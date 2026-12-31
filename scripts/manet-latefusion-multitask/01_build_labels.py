@@ -509,7 +509,19 @@ def process_itc_rasterization(
     print("   Calculando mapeamento de classes...")
     if 'DN' not in gdf.columns:
         raise SystemExit("[ABORT] annotations sem coluna 'DN' (classe).")
-    unique_dns = sorted(int(v) for v in gdf['DN'].dropna().unique())
+    dn_num = pd.to_numeric(gdf['DN'], errors='coerce')
+    valid_dn = np.isfinite(dn_num.to_numpy(dtype=np.float64))
+    valid_geom = gdf.geometry.notna() & (~gdf.geometry.is_empty)
+    keep_rows = valid_dn & valid_geom.to_numpy(dtype=bool)
+    n_dropped = int((~keep_rows).sum())
+    if n_dropped > 0:
+        print(f"   [WARN] Ignorando {n_dropped} feicao(oes) com DN nulo/invalido ou geometria vazia.")
+        gdf = gdf.loc[keep_rows].copy()
+        dn_num = dn_num.loc[keep_rows]
+    if len(gdf) == 0:
+        raise SystemExit("[ABORT] Nenhuma anotacao valida com DN numerico encontrada no AOI.")
+    gdf['DN'] = dn_num.astype(int)
+    unique_dns = sorted(int(v) for v in gdf['DN'].unique())
     if num_classes is not None and not remap_dense:
         ncls = int(num_classes)
         bad = [d for d in unique_dns if d < 1 or d >= ncls]

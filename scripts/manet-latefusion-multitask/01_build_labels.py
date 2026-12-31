@@ -56,6 +56,41 @@ def _load_chm_intensity_on_grid(chm_path, height, width, transform, crs,
     return chm, inten
 
 
+def _safe_to_file(gdf: gpd.GeoDataFrame, path: str, driver: str = "GPKG") -> None:
+    """Grava GeoDataFrame compativel com pandas 3.x (StringDtype) + geopandas/fiona."""
+    out = gdf.copy()
+    geom_col = out.geometry.name
+    for col in out.columns:
+        if col == geom_col:
+            continue
+        dt = out[col].dtype
+        if pd.api.types.is_string_dtype(dt) or str(dt).lower().startswith("string"):
+            out[col] = out[col].astype(object)
+        elif pd.api.types.is_integer_dtype(dt):
+            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).astype(np.int64)
+        elif pd.api.types.is_float_dtype(dt):
+            out[col] = pd.to_numeric(out[col], errors="coerce").astype(np.float64)
+    try:
+        out.to_file(path, driver=driver, engine="pyogrio")
+        return
+    except Exception:
+        pass
+    props = {}
+    for col in out.columns:
+        if col == geom_col:
+            continue
+        dt = out[col].dtype
+        if pd.api.types.is_integer_dtype(dt):
+            props[col] = "int"
+        elif pd.api.types.is_float_dtype(dt):
+            props[col] = "float"
+        else:
+            props[col] = "str"
+    geom_types = sorted({g.geom_type for g in out.geometry if g is not None and not g.is_empty})
+    geom_type = geom_types[0] if len(geom_types) == 1 else "Unknown"
+    out.to_file(path, driver=driver, schema={"geometry": geom_type, "properties": props})
+
+
 def _metric_gdf(gdf: gpd.GeoDataFrame):
     """Garante geometrias em coordenadas metricas para calculos de area/bloco/distancia."""
     if gdf.crs is not None and not gdf.crs.is_geographic:
@@ -441,7 +476,7 @@ def _save_split_audit_artifacts(
             if combined.crs is not None and bgdf.crs != combined.crs:
                 bgdf = bgdf.to_crs(combined.crs)
             blocks_gpkg = os.path.join(out_base_dir, "spatial_blocks_split.gpkg")
-            bgdf.to_file(blocks_gpkg, driver="GPKG")
+            _safe_to_file(bgdf, blocks_gpkg, driver="GPKG")
             print(f"   Blocos espaciais salvos p/ auditoria GIS: {blocks_gpkg}")
 
     print(f"   Auditoria de poligonos (treino/teste) salva em: {json_path} e {csv_path}")
@@ -717,7 +752,7 @@ def process_itc_rasterization(
             'centroid_y', 'orig_index', 'geometry',
         ]
         gpkg_cols = [c for c in gpkg_cols if c in current_gdf.columns or c == 'geometry']
-        current_gdf[gpkg_cols].to_file(split_data['vector_path'], driver='GPKG')
+        _safe_to_file(current_gdf[gpkg_cols], split_data['vector_path'], driver='GPKG')
         print(f"   Vetor do split salvo: {split_data['vector_path']} ({len(current_gdf)} polígonos)")
 
         if calc_distance:

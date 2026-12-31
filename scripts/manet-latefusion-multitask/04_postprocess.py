@@ -83,9 +83,19 @@ def _vectorize_binary_mask(mask_u8: np.ndarray, transform, crs, connectivity: in
         )
         total_ha = 0.0
 
-    gdf.to_file(out_gpkg, driver="GPKG")
+    def _write_vec(df, path, drv):
+        try:
+            df.to_file(path, driver=drv, engine="pyogrio")
+            return
+        except Exception:
+            pass
+        props = {c: ("int" if str(df[c].dtype).startswith("int") else "float")
+                 for c in df.columns if c != df.geometry.name}
+        df.to_file(path, driver=drv, schema={"geometry": "Polygon", "properties": props})
+
+    _write_vec(gdf, out_gpkg, "GPKG")
     if out_geojson:
-        gdf.to_file(out_geojson, driver="GeoJSON")
+        _write_vec(gdf, out_geojson, "GeoJSON")
     return {
         "n_polygons": int(len(gdf)),
         "total_area_ha": round(total_ha, 4),

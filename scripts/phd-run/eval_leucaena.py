@@ -66,6 +66,66 @@ def _binary_scores(pred_pos_1d, gt_pos_1d) -> dict:
     }
 
 
+def _boundary_f1(pred_mask_2d, gt_mask_2d, eval_mask_2d, px_size_m: float, tol_m: float = 1.0) -> float:
+    """Boundary F1 (BF1) estritamente dentro do holdout, com tolerancia em metros."""
+    import numpy as np  # noqa: PLC0415
+    from scipy.ndimage import binary_erosion, distance_transform_edt  # noqa: PLC0415
+
+    ys, xs = np.nonzero(eval_mask_2d)
+    if ys.size == 0:
+        return 0.0
+    tol_px = max(1.0, float(tol_m) / max(float(px_size_m), 1e-6))
+    pad = int(np.ceil(tol_px)) + 2
+    h, w = eval_mask_2d.shape
+    r0, r1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
+    c0, c1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
+
+    p_sub = np.asarray(pred_mask_2d[r0:r1, c0:c1], dtype=bool)
+    g_sub = np.asarray(gt_mask_2d[r0:r1, c0:c1], dtype=bool)
+    e_sub = np.asarray(eval_mask_2d[r0:r1, c0:c1], dtype=bool)
+
+    gt_b = g_sub & (~binary_erosion(g_sub)) & e_sub
+    pred_b = p_sub & (~binary_erosion(p_sub)) & e_sub
+    n_gt = int(gt_b.sum())
+    n_pr = int(pred_b.sum())
+    if n_gt == 0 and n_pr == 0:
+        return 1.0
+    if n_gt == 0 or n_pr == 0:
+        return 0.0
+
+    d_to_gt = distance_transform_edt(~gt_b)
+    d_to_pr = distance_transform_edt(~pred_b)
+    bp = float((d_to_gt[pred_b] <= tol_px).mean())
+    br = float((d_to_pr[gt_b] <= tol_px).mean())
+    bf1 = (2.0 * bp * br / (bp + br)) if (bp + br) > 0 else 0.0
+    return round(float(bf1), 6)
+
+
+def _pr_auc_exact(scores_1d, gt_pos_1d) -> float:
+    """Average Precision (PR-AUC) exata com tratamento de empates (identica ao sklearn)."""
+    import numpy as np  # noqa: PLC0415
+
+    s = np.asarray(scores_1d, dtype=np.float32)
+    g = np.asarray(gt_pos_1d, dtype=bool)
+    valid = np.isfinite(s)
+    s = s[valid]
+    g = g[valid]
+    n_pos = int(g.sum())
+    if n_pos == 0 or s.size == 0:
+        return 0.0
+    order = np.argsort(-s, kind="mergesort")
+    s_ord = s[order]
+    g_ord = g[order]
+    distinct = np.flatnonzero(np.diff(s_ord))
+    idx = np.r_[distinct, s_ord.size - 1]
+    tps = np.cumsum(g_ord, dtype=np.float64)[idx]
+    fps = (1.0 + idx.astype(np.float64)) - tps
+    prec = tps / np.maximum(tps + fps, 1.0)
+    rec = tps / float(n_pos)
+    rec_prev = np.r_[0.0, rec[:-1]]
+    return round(float(np.sum((rec - rec_prev) * prec)), 6)
+
+
 def _find_reg_post_raster(pred_dir: Path) -> Path | None:
     canon = pred_dir / "pred_reg_post_mask.tif"
     if canon.is_file():
@@ -239,15 +299,25 @@ def eval_pred_vs_masks(
     csv_rows = []
 
     # ── 1) SEGMENTATION HEAD (`pred_class.tif`) NO HOLDOUT ───────
+    px_size_m = abs(float(ref_transform.a)) if ref_transform is not None else 0.25
+    if ref_crs is not None and getattr(ref_crs, "is_geographic", False):
+        px_size_m = 0.25
+    gt_pos_2d = (gt_te == int(report_class)) & holdout_mask
+
     train_only_diag = {}
     if pred_seg is not None:
-        seg_scores = _binary_scores(pred_seg[holdout_mask] == int(report_class), gt_holdout_pos)
-        seg_scene_pct = round(float(100.0 * (pred_seg == int(report_class)).mean()), 4)
+        seg_pos_2d = (pred_seg == int(report_class))
+        seg_scores = _binary_scores(seg_pos_2d[holdout_mask], gt_holdout_pos)
+        seg_bf1_1m = _boundary_f1(seg_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=1.0)
+        seg_bf1_2m = _boundary_f1(seg_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=2.0)
+        seg_scene_pct = round(float(100.0 * seg_pos_2d.mean()), 4)
         out.update({
             "seg_holdout_f1": seg_scores["f1"],
             "seg_holdout_iou": seg_scores["iou"],
             "seg_holdout_precision": seg_scores["precision"],
             "seg_holdout_recall": seg_scores["recall"],
+            "seg_holdout_bf1_1m": seg_bf1_1m,
+            "seg_holdout_bf1_2m": seg_bf1_2m,
             "seg_holdout_tp": seg_scores["tp"],
             "seg_holdout_fp": seg_scores["fp"],
             "seg_holdout_fn": seg_scores["fn"],
@@ -261,6 +331,8 @@ def eval_pred_vs_masks(
             "iou": seg_scores["iou"],
             "precision": seg_scores["precision"],
             "recall": seg_scores["recall"],
+            "bf1_1m": seg_bf1_1m,
+            "bf1_2m": seg_bf1_2m,
             "tp_px": seg_scores["tp"],
             "fp_px": seg_scores["fp"],
             "fn_px": seg_scores["fn"],
@@ -275,13 +347,18 @@ def eval_pred_vs_masks(
 
     # ── 2) REGRESSION HEAD PÓS-PROCESSADA (RASTER BINÁRIO) ───────
     if pred_reg_post is not None:
-        rp_scores = _binary_scores(pred_reg_post[holdout_mask] > 0, gt_holdout_pos)
-        rp_scene_pct = round(float(100.0 * (pred_reg_post > 0).mean()), 4)
+        rp_pos_2d = (pred_reg_post > 0)
+        rp_scores = _binary_scores(rp_pos_2d[holdout_mask], gt_holdout_pos)
+        rp_bf1_1m = _boundary_f1(rp_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=1.0)
+        rp_bf1_2m = _boundary_f1(rp_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=2.0)
+        rp_scene_pct = round(float(100.0 * rp_pos_2d.mean()), 4)
         out.update({
             "reg_post_holdout_f1": rp_scores["f1"],
             "reg_post_holdout_iou": rp_scores["iou"],
             "reg_post_holdout_precision": rp_scores["precision"],
             "reg_post_holdout_recall": rp_scores["recall"],
+            "reg_post_holdout_bf1_1m": rp_bf1_1m,
+            "reg_post_holdout_bf1_2m": rp_bf1_2m,
             "reg_post_holdout_tp": rp_scores["tp"],
             "reg_post_holdout_fp": rp_scores["fp"],
             "reg_post_holdout_fn": rp_scores["fn"],
@@ -296,6 +373,8 @@ def eval_pred_vs_masks(
             "iou": rp_scores["iou"],
             "precision": rp_scores["precision"],
             "recall": rp_scores["recall"],
+            "bf1_1m": rp_bf1_1m,
+            "bf1_2m": rp_bf1_2m,
             "tp_px": rp_scores["tp"],
             "fp_px": rp_scores["fp"],
             "fn_px": rp_scores["fn"],
@@ -325,12 +404,16 @@ def eval_pred_vs_masks(
             else:
                 vec_burned = np.zeros((h, w), dtype=np.uint8)
             rv_scores = _binary_scores(vec_burned[holdout_mask] > 0, gt_holdout_pos)
+            rv_bf1_1m = _boundary_f1(vec_burned > 0, gt_pos_2d, holdout_mask, px_size_m, tol_m=1.0)
+            rv_bf1_2m = _boundary_f1(vec_burned > 0, gt_pos_2d, holdout_mask, px_size_m, tol_m=2.0)
             rv_scene_pct = round(float(100.0 * (vec_burned > 0).mean()), 4)
             out.update({
                 "reg_vec_holdout_f1": rv_scores["f1"],
                 "reg_vec_holdout_iou": rv_scores["iou"],
                 "reg_vec_holdout_precision": rv_scores["precision"],
                 "reg_vec_holdout_recall": rv_scores["recall"],
+                "reg_vec_holdout_bf1_1m": rv_bf1_1m,
+                "reg_vec_holdout_bf1_2m": rv_bf1_2m,
                 "reg_vec_n_polygons": int(len(vgdf)),
                 "reg_vec_file": reg_vec_path.name,
             })
@@ -342,6 +425,8 @@ def eval_pred_vs_masks(
                 "iou": rv_scores["iou"],
                 "precision": rv_scores["precision"],
                 "recall": rv_scores["recall"],
+                "bf1_1m": rv_bf1_1m,
+                "bf1_2m": rv_bf1_2m,
                 "tp_px": rv_scores["tp"],
                 "fp_px": rv_scores["fp"],
                 "fn_px": rv_scores["fn"],
@@ -368,6 +453,7 @@ def eval_pred_vs_masks(
                 diff = p_dist[valid_d] - g_dist[valid_d]
                 out["reg_raw_holdout_mae"] = round(float(np.mean(np.abs(diff))), 6)
                 out["reg_raw_holdout_rmse"] = round(float(np.sqrt(np.mean(diff ** 2))), 6)
+            out["reg_raw_holdout_pr_auc"] = _pr_auc_exact(p_dist[holdout_mask], gt_holdout_pos)
         except Exception as exc:  # noqa: BLE001
             print(f"[eval][WARN] falha ao calcular MAE/RMSE holdout de pred_dist.tif: {exc}")
 
@@ -404,12 +490,12 @@ def extract_holdout_summary(m: dict) -> dict:
         "n_test_holdout_polygons", "n_train_polygons", "split_mode",
         "min_train_test_polygon_distance_m",
         "seg_holdout_f1", "seg_holdout_iou", "seg_holdout_precision",
-        "seg_holdout_recall", "seg_scene_pct_class",
+        "seg_holdout_recall", "seg_holdout_bf1_1m", "seg_holdout_bf1_2m", "seg_scene_pct_class",
         "reg_post_holdout_f1", "reg_post_holdout_iou", "reg_post_holdout_precision",
-        "reg_post_holdout_recall", "reg_post_scene_pct_class",
+        "reg_post_holdout_recall", "reg_post_holdout_bf1_1m", "reg_post_holdout_bf1_2m", "reg_post_scene_pct_class",
         "reg_vec_holdout_f1", "reg_vec_holdout_iou", "reg_vec_holdout_precision",
-        "reg_vec_holdout_recall", "reg_vec_n_polygons",
-        "reg_raw_holdout_mae", "reg_raw_holdout_rmse",
+        "reg_vec_holdout_recall", "reg_vec_holdout_bf1_1m", "reg_vec_holdout_bf1_2m", "reg_vec_n_polygons",
+        "reg_raw_holdout_mae", "reg_raw_holdout_rmse", "reg_raw_holdout_pr_auc",
     )
     return {k: m[k] for k in keys if k in m}
 

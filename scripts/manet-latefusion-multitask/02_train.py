@@ -774,6 +774,20 @@ def _split_blocks(fg_coords, H, W, block, frac, seed=42):
     return is_val
 
 
+def _parse_band_list(raw):
+    """Aceita None, lista de ints, ou string '1,2,3' -> lista de ints 1-based ou None."""
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        vals = [int(x) for x in raw if str(x).strip()]
+        return vals or None
+    s = str(raw).strip()
+    if not s or s.lower() in ("none", "all", "null"):
+        return None
+    vals = [int(tok.strip()) for tok in s.replace(";", ",").split(",") if tok.strip()]
+    return vals or None
+
+
 def _window_in_split(coords, p, block, is_val, want_val):
     """True p/ os centros cujo patch p×p cai INTEIRO em blocos do split pedido.
     Patches que cruzam a fronteira treino/validação são descartados, então
@@ -833,12 +847,15 @@ class OnTheFlyMangroveDataset(Dataset):
                  lidar_norm='minmax', lidar_minmax_scope='band',
                  lidar_min=None, lidar_max=None,
                  reg_mask_path=None, cluster_edge_m=10.0,
-                 reg_outer_anchor_m=1.0, focal_class=1):
+                 reg_outer_anchor_m=1.0, focal_class=1,
+                 rgb_bands=None, lidar_bands=None):
         super().__init__()
         self.psize       = int(patch_size)
         self.latefusion  = bool(latefusion)
         self.rgb_res     = float(rgb_res)
         self.chm_res     = float(chm_res)
+        self.rgb_bands   = [int(b) for b in rgb_bands] if rgb_bands else None
+        self.lidar_bands = [int(b) for b in lidar_bands] if lidar_bands else None
         self.label_shift = int(label_shift)
         self.bg_ignore_value = int(bg_ignore_value)
         # num_classes: rótulos fora de [0, num_classes) (nodata) → bg_ignore_value
@@ -857,6 +874,12 @@ class OnTheFlyMangroveDataset(Dataset):
         # ── Carrega rasters grandes (uma vez) ─────────────────
         self.image, ref, depth, reg_mask_arr, img_tf, img_crs = _load_on_image_grid(
             image_path, ref_path, depth_path, reg_mask_path=reg_mask_path)
+        if self.rgb_bands is not None:
+            bad = [b for b in self.rgb_bands if b < 1 or b > self.image.shape[0]]
+            if bad:
+                raise ValueError(f"--rgb_bands invalido {self.rgb_bands}: imagem tem {self.image.shape[0]} bandas.")
+            self.image = np.ascontiguousarray(self.image[[b - 1 for b in self.rgb_bands]])
+            print(f"  [RGB] Selecionadas bandas 1-based {self.rgb_bands} → {self.image.shape[0]} canal(is)")
         self.img_tf = img_tf
         self.img_crs = img_crs
         self.reg_mask_path_used = reg_mask_path if (reg_mask_path and os.path.isfile(str(reg_mask_path))) else None
@@ -969,6 +992,12 @@ class OnTheFlyMangroveDataset(Dataset):
             with rio.open(chm_path) as s:
                 chm = s.read(window=Window(c_lo, r_lo, c_hi - c_lo, r_hi - r_lo)
                              ).astype(np.float32, copy=False)      # (Cc, h, w)
+            if self.lidar_bands is not None:
+                bad_l = [b for b in self.lidar_bands if b < 1 or b > chm.shape[0]]
+                if bad_l:
+                    raise ValueError(f"--lidar_bands invalido {self.lidar_bands}: raster LiDAR tem {chm.shape[0]} bandas.")
+                chm = np.ascontiguousarray(chm[[b - 1 for b in self.lidar_bands]])
+                print(f"  [CHM] Selecionadas bandas LiDAR 1-based {self.lidar_bands} → {chm.shape[0]} canal(is)")
             M[0, 0] -= r_lo                    # termo constante → relativo
             M[1, 0] -= c_lo                    # ao recorte
             self.chm_M = M
@@ -1406,11 +1435,12 @@ class MultitaskHead(nn.Module):
     def __init__(self, feature_extractor: nn.Module,
                  dec_out_channels: int, num_classes: int,
                  dist_guided: bool = False, task: str = 'multitask',
-                 reg_bias_init: float = 0.0):
+                 reg_bias_init: float = 0.0, concat_reg_to_seg: bool = True):
         super().__init__()
         self.feature_extractor = feature_extractor
         self.dist_guided       = dist_guided
         self.task              = task
+        self.concat_reg_to_seg = bool(concat_reg_to_seg)
 
         # ── Cabeça de regressão (distância) ───────────────────────
         if task in ('multitask', 'regression'):
@@ -1431,7 +1461,8 @@ class MultitaskHead(nn.Module):
         # multitask      → dec_out_channels + 1 (canal de distância / atenção)
         # classification → dec_out_channels (sem ramo de regressão)
         if task in ('multitask', 'classification'):
-            clf_in = dec_out_channels + 1 if task == 'multitask' else dec_out_channels
+            use_reg_ch = (task == 'multitask') and (self.dist_guided or self.concat_reg_to_seg)
+            clf_in = dec_out_channels + 1 if use_reg_ch else dec_out_channels
             self.clf_head = nn.Sequential(
                 nn.Conv2d(clf_in, 64, 3, padding=1),
                 nn.BatchNorm2d(64),
@@ -1458,8 +1489,10 @@ class MultitaskHead(nn.Module):
             attn = dist_pred                             # (B, 1, H, W) ∈ [0,1]
             feat_guided = feat * attn                    # (B, C, H, W)
             clf_input = torch.cat([feat_guided, attn], dim=1)   # (B, C+1, H, W)
-        else:
+        elif self.concat_reg_to_seg:
             clf_input = torch.cat([feat, dist_pred], dim=1)     # (B, C+1, H, W)
+        else:
+            clf_input = feat                                    # T3: regressao auxiliar sem concat
 
         seg_logits = self.clf_head(clf_input)       # (B, num_classes, H, W)
 
@@ -1589,10 +1622,11 @@ def build_model(args) -> nn.Module:
             backbone_lidar = backbone_lidar,
             feat_channels  = feature_channels,
             num_classes    = args.num_classes,
-            dist_guided    = args.dist_guided,
-            task           = task,
-            fusion         = getattr(args, 'fusion', 'concat'),
-            reg_bias_init  = getattr(args, 'reg_bias_init', 0.0),
+            dist_guided       = args.dist_guided,
+            task              = task,
+            fusion            = getattr(args, 'fusion', 'concat'),
+            reg_bias_init     = getattr(args, 'reg_bias_init', 0.0),
+            concat_reg_to_seg = getattr(args, 'concat_reg_to_seg', True),
         )
         extra = (f"| {'dist-guided' if args.dist_guided else 'concat'} "
                  f"| clf ({args.num_classes} cls)") if task != 'regression' else ""
@@ -1609,6 +1643,7 @@ def build_model(args) -> nn.Module:
         dist_guided       = args.dist_guided,
         task              = task,
         reg_bias_init     = getattr(args, 'reg_bias_init', 0.0),
+        concat_reg_to_seg = getattr(args, 'concat_reg_to_seg', True),
     )
     extra = (f"| {'dist-guided' if args.dist_guided else 'concat'} "
              f"| clf ({args.num_classes} cls)") if task != 'regression' else ""
@@ -1968,12 +2003,13 @@ class LateFusionGeneric(nn.Module):
     def __init__(self, backbone_rgb: nn.Module, backbone_lidar: nn.Module,
                  feat_channels: int, num_classes: int, dist_guided: bool = False,
                  task: str = 'multitask', fusion: str = 'concat',
-                 reg_bias_init: float = 0.0):
+                 reg_bias_init: float = 0.0, concat_reg_to_seg: bool = True):
         super().__init__()
-        self.backbone_rgb   = backbone_rgb
-        self.backbone_lidar = backbone_lidar
-        self.dist_guided    = dist_guided
-        self.task           = task
+        self.backbone_rgb      = backbone_rgb
+        self.backbone_lidar    = backbone_lidar
+        self.dist_guided       = dist_guided
+        self.task              = task
+        self.concat_reg_to_seg = bool(concat_reg_to_seg)
 
         # ── Módulo de fusão plugável (concat | gated | xattn) ─────
         # Todos devolvem 2*feat canais, mantendo as cabeças inalteradas.
@@ -1997,7 +2033,8 @@ class LateFusionGeneric(nn.Module):
         # multitask      → fused + 1 (canal de distância / atenção)
         # classification → fused (sem ramo de regressão → sem canal extra)
         if task in ('multitask', 'classification'):
-            clf_in = fused_ch + 1 if task == 'multitask' else fused_ch
+            use_reg_ch = (task == 'multitask') and (self.dist_guided or self.concat_reg_to_seg)
+            clf_in = fused_ch + 1 if use_reg_ch else fused_ch
             self.clf_head = nn.Sequential(
                 nn.Conv2d(clf_in, 64, 3, padding=1),
                 nn.BatchNorm2d(64),
@@ -2033,8 +2070,10 @@ class LateFusionGeneric(nn.Module):
         if self.dist_guided:
             attn = dist_pred
             clf_input = torch.cat([feat * attn, attn], dim=1)
-        else:
+        elif self.concat_reg_to_seg:
             clf_input = torch.cat([feat, dist_pred], dim=1)
+        else:
+            clf_input = feat
         seg_logits = self.clf_head(clf_input)
         return dist_pred, seg_logits
 
@@ -3394,6 +3433,8 @@ def _train_inner(args, run_root_dir: str, logs_dir: str):
             cluster_edge_m  = getattr(args, 'cluster_edge_m', 10.0),
             reg_outer_anchor_m = getattr(args, 'reg_outer_anchor_m', 1.0),
             focal_class     = int(getattr(args, 'report_class', 1)),
+            rgb_bands       = _parse_band_list(getattr(args, 'rgb_bands', None)),
+            lidar_bands     = _parse_band_list(getattr(args, 'lidar_bands', None)),
         )
         # validação = blocos espaciais reservados do mesmo raster (mesma
         # memória, sem recarregar). None se --val_fraction 0.
@@ -3415,11 +3456,19 @@ def _train_inner(args, run_root_dir: str, logs_dir: str):
         args.lidar_max = (train_set.lidar_max.tolist()
                           if train_set.lidar_max is not None else None)
         args.norm_values = norm_values
+        args.rgb_bands = train_set.rgb_bands
+        args.lidar_bands = train_set.lidar_bands
+        if train_set.image.shape[0] != args.channels:
+            print(f"  ℹ️  Ajustando args.channels: {args.channels} → {train_set.image.shape[0]} (bandas opticas efetivas)")
+            args.channels = int(train_set.image.shape[0])
         if latefusion:
             # patch CHM medido nos rasters → build_model monta o braço CHM p/
-            # ele; chm_resolution acompanha a razão medida (checkpoint/predict)
+            # ele; chm_resolution e lidar_channels acompanham o raster real (checkpoint/predict)
             args.chm_patch = int(train_set.chm_patch)
             args.chm_resolution = float(args.rgb_resolution / train_set.chm_ratio)
+            if getattr(train_set, 'chm', None) is not None and train_set.chm.shape[0] != args.lidar_channels:
+                print(f"  ℹ️  Ajustando args.lidar_channels: {args.lidar_channels} → {train_set.chm.shape[0]} (bandas reais do raster)")
+                args.lidar_channels = int(train_set.chm.shape[0])
 
     else:
         args.rgb_norm = 'constant'   # MangroveDataset divide por 255
@@ -4163,6 +4212,10 @@ def get_args():
                         "cabeças; 'gated' e 'xattn' adicionam parâmetros de fusão.")
     p.add_argument('--lidar_channels', type=int, default=4,
                    help='Número de canais do raster CHM/LiDAR.')
+    p.add_argument('--rgb_bands', type=str, default=None,
+                   help='Subconjunto opcional de bandas opticas 1-based (ex.: "1,2,3" p/ RGB sem NIR; "2,3,4" sem Blue).')
+    p.add_argument('--lidar_bands', type=str, default=None,
+                   help='Subconjunto opcional de bandas LiDAR 1-based (ex.: "1" so CHM; "1,2" CHM+RET_PER_PULSE; "1,3" CHM+GROUND_RATIO).')
     p.add_argument('--lidar_norm', type=str, default='minmax',
                    choices=['minmax', 'values'],
                    help="Normalização das --lidar_channels bandas do raster "
@@ -4198,6 +4251,10 @@ def get_args():
                         'mapa de atenção espacial que pondera as features antes da '
                         'classificação. Recomendado quando o target de regressão é '
                         'mapa de distância euclidiana (pico no centro da copa).')
+    p.add_argument('--concat_reg_to_seg', type=_as_bool, default=True,
+                   help='[multitask] Se True (padrao), concatena o mapa previsto da '
+                        'regression head na entrada da segmentation head (128->129). '
+                        'Se False (ablacao T3), mantem a regressao apenas como loss auxiliar.')
     p.add_argument('--num_classes', type=int, default=6,
                    help='Número de classes de segmentação, contando o fundo 0 '
                         '(rótulos 0..num_classes-1). Ex.: rótulos {0,1} → 2. Com '

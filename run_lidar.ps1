@@ -18,7 +18,11 @@ param(
     [int]$Workers = 4,
     [int]$Threads = 12,
     [ValidateSet("perfile", "catalog")]
-    [string]$GeotreesProtocol = "perfile"
+    [string]$GeotreesProtocol = "perfile",
+    [string]$AlsRoot = "",
+    [ValidateSet("structural3", "pulsedensity", "pointdensity", "none")]
+    [string]$AlsProducts = "structural3",
+    [switch]$NoAlsSync
 )
 $ErrorActionPreference = "Stop"
 & (Join-Path $PSScriptRoot "scripts\lidar-products\run_lidar_pipeline.ps1") @PSBoundParameters

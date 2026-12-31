@@ -52,6 +52,33 @@ def laz_for_tiles(aoi_gpkg: Path, optical: list[str], laz_dir: Path) -> list[str
     return sorted(stems)
 
 
+def chm_products_for_tiles(aoi_gpkg: Path, optical: list[str], products_dir: Path) -> list[str]:
+    import geopandas as gpd
+
+    if not products_dir.is_dir():
+        return []
+    chm_files = {p.name[:-8]: p for p in products_dir.glob("*_CHM.tif")}
+    if not chm_files:
+        return []
+
+    stems: set[str] = set()
+    gdf = gpd.read_file(aoi_gpkg)
+    for col in NOMENC_FIELDS:
+        if col not in gdf.columns:
+            continue
+        for v in gdf[col].tolist():
+            for name in _split_names(v):
+                if name in chm_files:
+                    stems.add(name)
+
+    opt = set(optical)
+    for stem in chm_files:
+        if stem in opt or any(stem.startswith(t + "-") for t in opt):
+            stems.add(stem)
+
+    return sorted(stems)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", required=True, help="PHD_RUN_ROOT")
@@ -81,18 +108,22 @@ def main() -> None:
             "Cheque NOMENC_* vs tiles/optical/rgbnir/*.tif."
         )
     laz = laz_for_tiles(aoi_gpkg, optical, laz_dir)
+    products_dir = root / "tiles" / "lidar" / "products"
+    chm = chm_products_for_tiles(aoi_gpkg, optical, products_dir)
 
     out = {
         "aoi": a.aoi,
         "resolved_via": how,
         "optical_tiles": optical,
         "laz_stems": laz,
+        "chm_stems": chm,
         "n_optical": len(optical),
         "n_laz": len(laz),
+        "n_chm": len(chm),
         "paths": {
             "rgbnir": str(rgb_dir).replace("\\", "/"),
             "laz": str(laz_dir).replace("\\", "/"),
-            "products": str(root / "tiles" / "lidar" / "products").replace("\\", "/"),
+            "products": str(products_dir).replace("\\", "/"),
             "rasters": str(root / "tiles" / "lidar" / "rasters").replace("\\", "/"),
         },
     }

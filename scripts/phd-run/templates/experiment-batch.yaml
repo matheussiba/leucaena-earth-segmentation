@@ -13,11 +13,11 @@ task: multitask
 latefusion: true
 fusion: concat
 channels: 4
-lidar_channels: 2
+lidar_channels: 3
 num_classes: 6
 report_class: 1
 bands_opt: [B, G, R, NIR]
-bands_lidar: [CHM, INTENSITY]
+bands_lidar: [CHM, RET_PER_PULSE, GROUND_RATIO]
 
 patch_size: 256
 on_the_fly: true

@@ -73,7 +73,7 @@ def load_env(repo: Path) -> dict:
                 continue
             k, v = line.split("=", 1)
             env[k.strip()] = v.strip().strip('"').strip("'")
-    for k in ("PHD_RUN_ROOT", "TRAIN_PROFILE", "R_BIN"):
+    for k in ("PHD_RUN_ROOT", "TRAIN_PROFILE", "R_BIN", "ALS_IGC_ROOT"):
         if k not in env and os.environ.get(k):
             env[k] = os.environ[k]
     return env
@@ -222,7 +222,8 @@ def config_summary(cfg: dict, profile: str = "lab") -> dict:
         eff_batch = phys_batch * grad_accum
 
     keys = (
-        "network", "task", "latefusion", "fusion", "channels", "lidar_channels",
+        "network", "task", "latefusion", "fusion", "concat_reg_to_seg",
+        "channels", "lidar_channels", "rgb_bands", "lidar_bands",
         "num_classes", "report_class", "patch_size", "on_the_fly", "save_patches",
         "epochs", "lr", "momentum", "weight_decay", "warmup_epochs", "grad_clip",
         "label_smoothing", "pretrained", "seed", "cudnn_benchmark",
@@ -419,8 +420,25 @@ def _run_holdout_eval_for_prediction(lay: Layout, rd: Path, aoi: str, out_dir: P
     save_run_yaml(rd, data)
 
 
+def phase_als_sync(lay: Layout, aoi: str, als_root: str | None = None,
+                   force: bool = False, dry=False) -> int:
+    """Sincroniza no HOST apenas os CHMs necessarios do AOI a partir de O:\\ALS_IGC (se faltarem)."""
+    sync_py = REPO / "pipeline" / "sync_als_igc.py"
+    if not sync_py.is_file():
+        return 0
+    args = ["--root", str(lay.root), "--aoi", aoi]
+    if als_root:
+        args += ["--als-root", als_root]
+    if force:
+        args += ["--force"]
+    if dry:
+        args += ["--dry-run"]
+    return host_run(sync_py, args, dry=False if dry else False)
+
+
 # --------------------------------------------------------------------------- phases
-def phase_lidar(aoi: str, engine: str = "python", force: bool = False, dry=False) -> int:
+def phase_lidar(aoi: str, engine: str = "python", force: bool = False,
+                no_als_sync: bool = False, als_root: str | None = None, dry=False) -> int:
     ps1 = REPO / "run_lidar.ps1"
     if not ps1.is_file():
         sys.exit(f"[ABORT] nao encontrado: {ps1}")
@@ -430,6 +448,10 @@ def phase_lidar(aoi: str, engine: str = "python", force: bool = False, dry=False
     ]
     if force:
         cmd.append("-Force")
+    if no_als_sync:
+        cmd.append("-NoAlsSync")
+    if als_root:
+        cmd += ["-AlsRoot", als_root]
     print(f"[lidar] Engine={engine} aoi={aoi}")
     return _run(cmd, cwd=REPO, dry=dry)
 
@@ -505,7 +527,7 @@ def phase_resolve(lay: Layout, cfg: dict, aoi: str, runtime: str, dry=False) -> 
             sys.exit(
                 f"[ABORT] latefusion precisa de LiDAR, mas aoi_lidar falhou "
                 f"(missing={missing}).\n"
-                f"        Esperado: {rasters}/<tile>.tif  [CHM, INTENSITY]"
+                f"        Esperado: {rasters}/<tile>.tif  [CHM, RET_PER_PULSE, GROUND_RATIO]"
             )
     return {
         "dataset_id": did,
@@ -602,9 +624,10 @@ def phase_train(lay, cfg, aoi, res, run, runtime, dry=False):
         "--model_dir", _p(lay, runtime, model_dir),
         "--arch", str(cfg.get("network", "manet")),
         "--channels", str(cfg.get("channels", 4)),
-        "--lidar_channels", str(cfg.get("lidar_channels", 2)),
+        "--lidar_channels", str(cfg.get("lidar_channels", 3)),
         "--latefusion", str(cfg.get("latefusion", True)),
         "--fusion", str(cfg.get("fusion", "concat")),
+        "--concat_reg_to_seg", str(cfg.get("concat_reg_to_seg", True)),
         "--task_multitask", str(task == "multitask"),
         "--task_classification", str(task == "classification"),
         "--task_regression", str(task == "regression"),
@@ -638,6 +661,14 @@ def phase_train(lay, cfg, aoi, res, run, runtime, dry=False):
         "--resume", "True",
         "--amp",
     ]
+    if cfg.get("rgb_bands"):
+        rb = cfg["rgb_bands"]
+        rb_str = ",".join(str(x) for x in rb) if isinstance(rb, (list, tuple)) else str(rb)
+        args += ["--rgb_bands", rb_str]
+    if cfg.get("lidar_bands"):
+        lb = cfg["lidar_bands"]
+        lb_str = ",".join(str(x) for x in lb) if isinstance(lb, (list, tuple)) else str(lb)
+        args += ["--lidar_bands", lb_str]
     if cfg.get("pretrained", True):
         args += ["--pretrained"]
     if cfg.get("_init_from"):
@@ -743,6 +774,10 @@ def main():
                     default="python", help="engine do passo lidar (default: python)")
     ap.add_argument("--force-lidar", dest="force_lidar", action="store_true")
     ap.add_argument("--skip-lidar", dest="skip_lidar", action="store_true")
+    ap.add_argument("--no-als-sync", dest="no_als_sync", action="store_true",
+                    help="Desativa transferencia automatica sob demanda de O:\\ALS_IGC")
+    ap.add_argument("--als-root", dest="als_root", default=None,
+                    help="Sobrepoe ALS_IGC_ROOT (default: .env ou O:/ALS_IGC [Win] / /mnt/o/ALS_IGC [Linux])")
     ap.add_argument("--force-resolve", dest="force_resolve", action="store_true")
     ap.add_argument("-mask", dest="use_mask", action="store_true")
     ap.add_argument("-mask-gpkg", dest="mask_gpkg", default=None)
@@ -774,7 +809,11 @@ def main():
     if a.phase == "lidar":
         if not a.aoi:
             sys.exit("[ABORT] -aoi <nome> e obrigatorio.")
-        rc = phase_lidar(a.aoi, engine=a.lidar_engine, force=a.force_lidar, dry=a.dry_run)
+        rc = phase_lidar(
+            a.aoi, engine=a.lidar_engine, force=a.force_lidar,
+            no_als_sync=a.no_als_sync, als_root=(a.als_root or env.get("ALS_IGC_ROOT")),
+            dry=a.dry_run,
+        )
         if rc not in (0, None) and not a.dry_run:
             sys.exit(f"[ABORT] lidar rc={rc}")
         print("\n[OK] fases concluidas: lidar")
@@ -806,9 +845,19 @@ def main():
         phases = [a.phase]
 
     if "lidar" in phases:
-        rc = phase_lidar(a.aoi, engine=a.lidar_engine, force=a.force_lidar, dry=a.dry_run)
+        rc = phase_lidar(
+            a.aoi, engine=a.lidar_engine, force=a.force_lidar,
+            no_als_sync=a.no_als_sync, als_root=(a.als_root or env.get("ALS_IGC_ROOT")),
+            dry=a.dry_run,
+        )
         if rc not in (0, None) and not a.dry_run:
             sys.exit(f"[ABORT] lidar rc={rc}")
+    elif needs_lidar and not a.no_als_sync and not a.dry_run:
+        # Mesmo sem rodar a fase lidar completa, garante sync sob demanda dos CHMs ausentes no host
+        phase_als_sync(
+            lay, a.aoi, als_root=(a.als_root or env.get("ALS_IGC_ROOT")),
+            force=False, dry=False,
+        )
 
     res = phase_resolve(lay, cfg, a.aoi, a.runtime, dry=a.dry_run)
 

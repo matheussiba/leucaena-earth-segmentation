@@ -8,11 +8,11 @@ task: multitask                # multitask | classification | regression
 latefusion: true               # 2 bracos (RGBNIR + CHM/LiDAR)
 fusion: concat                 # concat | gated | xattn
 channels: 4                    # bandas opticas (B, G, R, NIR)
-lidar_channels: 2              # CHM + INTENSITY
+lidar_channels: 3              # CHM + RET_PER_PULSE + GROUND_RATIO
 num_classes: 6
 report_class: 1                # 1 = Leucaena leucocephala
 bands_opt: [B, G, R, NIR]
-bands_lidar: [CHM, INTENSITY]
+bands_lidar: [CHM, RET_PER_PULSE, GROUND_RATIO]
 
 patch_size: 256
 on_the_fly: true

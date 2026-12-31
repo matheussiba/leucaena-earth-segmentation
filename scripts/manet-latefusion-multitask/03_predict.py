@@ -217,11 +217,13 @@ class MultitaskHead(nn.Module):
     """
     def __init__(self, feature_extractor: nn.Module,
                  dec_out_channels: int, num_classes: int,
-                 dist_guided: bool = False, task: str = 'multitask'):
+                 dist_guided: bool = False, task: str = 'multitask',
+                 concat_reg_to_seg: bool = True):
         super().__init__()
         self.feature_extractor = feature_extractor
         self.dist_guided       = dist_guided
         self.task              = task
+        self.concat_reg_to_seg = bool(concat_reg_to_seg)
 
         if task in ('multitask', 'regression'):
             reg_hidden = max(32, dec_out_channels // 2)
@@ -235,7 +237,8 @@ class MultitaskHead(nn.Module):
 
         if task in ('multitask', 'classification'):
             clf_hidden = max(32, dec_out_channels)
-            clf_in = dec_out_channels + 1 if task == 'multitask' else dec_out_channels
+            use_reg_ch = (task == 'multitask') and (self.dist_guided or self.concat_reg_to_seg)
+            clf_in = dec_out_channels + 1 if use_reg_ch else dec_out_channels
             self.clf_head = nn.Sequential(
                 nn.Conv2d(clf_in, clf_hidden, 3, padding=1),
                 nn.BatchNorm2d(clf_hidden),
@@ -257,8 +260,10 @@ class MultitaskHead(nn.Module):
             attn        = dist_pred
             feat_guided = feat * attn
             clf_input   = torch.cat([feat_guided, attn], dim=1)
-        else:
+        elif self.concat_reg_to_seg:
             clf_input   = torch.cat([feat, dist_pred], dim=1)
+        else:
+            clf_input   = feat
         seg_logits = self.clf_head(clf_input)
         return dist_pred, seg_logits
 
@@ -504,12 +509,14 @@ class LateFusionGeneric(nn.Module):
     """
     def __init__(self, backbone_rgb: nn.Module, backbone_lidar: nn.Module,
                  feat_channels: int, num_classes: int, dist_guided: bool = False,
-                 task: str = 'multitask', fusion: str = 'concat'):
+                 task: str = 'multitask', fusion: str = 'concat',
+                 concat_reg_to_seg: bool = True):
         super().__init__()
-        self.backbone_rgb   = backbone_rgb
-        self.backbone_lidar = backbone_lidar
-        self.dist_guided    = dist_guided
-        self.task           = task
+        self.backbone_rgb      = backbone_rgb
+        self.backbone_lidar    = backbone_lidar
+        self.dist_guided       = dist_guided
+        self.task              = task
+        self.concat_reg_to_seg = bool(concat_reg_to_seg)
 
         # ── Módulo de fusão plugável (concat | gated | xattn) ─────
         # Todos devolvem 2*feat canais, mantendo as cabeças inalteradas.
@@ -531,7 +538,8 @@ class LateFusionGeneric(nn.Module):
         # multitask      → fused + 1 (canal de distância / atenção)
         # classification → fused (sem ramo de regressão → sem canal extra)
         if task in ('multitask', 'classification'):
-            clf_in = fused_ch + 1 if task == 'multitask' else fused_ch
+            use_reg_ch = (task == 'multitask') and (self.dist_guided or self.concat_reg_to_seg)
+            clf_in = fused_ch + 1 if use_reg_ch else fused_ch
             self.clf_head = nn.Sequential(
                 nn.Conv2d(clf_in, 64, 3, padding=1),
                 nn.BatchNorm2d(64),
@@ -567,8 +575,10 @@ class LateFusionGeneric(nn.Module):
         if self.dist_guided:
             attn = dist_pred
             clf_input = torch.cat([feat * attn, attn], dim=1)
-        else:
+        elif self.concat_reg_to_seg:
             clf_input = torch.cat([feat, dist_pred], dim=1)
+        else:
+            clf_input = feat
         seg_logits = self.clf_head(clf_input)
         return dist_pred, seg_logits
 
@@ -667,9 +677,10 @@ def build_model(args, n_channels: int, n_classes: int) -> nn.Module:
             backbone_lidar = backbone_lidar,
             feat_channels  = feature_channels,
             num_classes    = n_classes,
-            dist_guided    = args.dist_guided,
-            task           = task,
-            fusion         = fusion,
+            dist_guided       = args.dist_guided,
+            task              = task,
+            fusion            = fusion,
+            concat_reg_to_seg = getattr(args, 'concat_reg_to_seg', True),
         )
         extra = f"| clf {n_classes} classes" if task != 'regression' else "| regressão"
         print(f"  [Model] LateFusion ({fusion}) {task} | arch={arch} | "
@@ -690,6 +701,7 @@ def build_model(args, n_channels: int, n_classes: int) -> nn.Module:
             num_classes       = n_classes,
             dist_guided       = args.dist_guided,
             task              = task,
+            concat_reg_to_seg = getattr(args, 'concat_reg_to_seg', True),
         )
         extra = f"| clf {n_classes} classes" if task != 'regression' else "| regressão"
         print(f"  [Model] Single-source {task} | arch={arch} {extra} "
@@ -777,9 +789,10 @@ class LazyTiffReader:
     """
     def __init__(self, path: str, norm: bool = True, rgb_norm: str = 'div255',
                  rgb_mean=None, rgb_std=None, rgb_min=None, rgb_max=None,
-                 rgb_norm_const=255.0):
+                 rgb_norm_const=255.0, rgb_bands=None):
         self.path = path
         self.norm = norm
+        self.rgb_bands = [int(b) for b in rgb_bands] if rgb_bands else None
         # mesma normalização do treino (restaurada do checkpoint). NaN → 0 sempre.
         #   'none'     → valores como estão
         #   'minmax'   → (x - min)/(max - min) por banda, clip [0,1]
@@ -804,7 +817,8 @@ class LazyTiffReader:
         # Lê metadados via rasterio — preserva CRS e transform fielmente
         import rasterio as rio
         with rio.open(path) as src:
-            self.bands  = src.count
+            self.src_bands = src.count
+            self.bands  = len(self.rgb_bands) if self.rgb_bands is not None else src.count
             self.rows   = src.height
             self.cols   = src.width
             self._meta  = src.meta.copy()   # contém crs, transform, driver, dtype…
@@ -814,12 +828,13 @@ class LazyTiffReader:
         Reabre via GDAL a cada chamada — seguro para multiprocessing.
         """
         ds  = gdal.Open(self.path)
-        out = np.zeros((self.bands, h, w), dtype=np.float32)
-        for b in range(self.bands):
-            data = ds.GetRasterBand(b + 1).ReadAsArray(c, r, w, h)
+        band_indices = self.rgb_bands if self.rgb_bands is not None else list(range(1, self.src_bands + 1))
+        out = np.zeros((len(band_indices), h, w), dtype=np.float32)
+        for i, b1 in enumerate(band_indices):
+            data = ds.GetRasterBand(b1).ReadAsArray(c, r, w, h)
             if data is None:
                 data = np.full((h, w), np.nan, dtype=np.float32)   # → 0 abaixo
-            out[b] = data.astype(np.float32)
+            out[i] = data.astype(np.float32)
         ds = None   # fecha
         if self.norm:
             if self.rgb_norm == 'minmax':
@@ -887,12 +902,13 @@ class LazyChmReader:
     def __init__(self, chm_path: str, rgb_meta: dict,
                  patch_size: int, rgb_resolution: float, chm_resolution: float,
                  norm: bool = True, lidar_channels: int = 1, norm_values=None,
-                 lidar_norm=None, lidar_min=None, lidar_max=None):
+                 lidar_norm=None, lidar_min=None, lidar_max=None, lidar_bands=None):
         import rasterio as rio
         self.path = chm_path
         self.norm = norm
         self.patch_size = patch_size
-        self.lidar_channels = int(lidar_channels)
+        self.lidar_bands = [int(b) for b in lidar_bands] if lidar_bands else None
+        self.lidar_channels = len(self.lidar_bands) if self.lidar_bands is not None else int(lidar_channels)
         # lidar_norm (do checkpoint): 'minmax' → (x-min)/(max-min) com os min/max
         # do TREINO; 'values'/None (ckpt antigo) → tetos norm_values (legado)
         self.lidar_norm = lidar_norm
@@ -922,13 +938,15 @@ class LazyChmReader:
             n_bands = src.count
         # banda a banda, o raster precisa casar com o treino (senão canais
         # faltantes viram zero ou os min/max são aplicados às bandas erradas)
-        if n_bands < self.lidar_channels:
+        if self.lidar_bands is not None:
+            if max(self.lidar_bands) > n_bands or min(self.lidar_bands) < 1:
+                raise ValueError(f"[CHM] raster tem {n_bands} bandas, mas checkpoint exige lidar_bands={self.lidar_bands}.")
+        elif n_bands < self.lidar_channels:
             raise ValueError(f"[CHM] raster tem {n_bands} bandas, mas o modelo foi "
                              f"treinado com lidar_channels={self.lidar_channels}.")
-        if self.lidar_min is not None and self.lidar_min.shape[0] != n_bands:
-            raise ValueError(f"[CHM] raster tem {n_bands} bandas, mas o checkpoint "
-                             f"tem min/max de {self.lidar_min.shape[0]} bandas "
-                             f"(raster diferente do treino?).")
+        if self.lidar_min is not None and self.lidar_min.shape[0] != self.lidar_channels:
+            raise ValueError(f"[CHM] checkpoint tem lidar_channels={self.lidar_channels}, mas "
+                             f"lidar_min/lidar_max tem {self.lidar_min.shape[0]} bandas.")
         rgb_crs = rgb_meta.get('crs', None)
         self.M, err = _rgb_to_chm_map(rgb_meta['transform'], rgb_crs, chm_tf, chm_crs,
                                       rgb_meta['height'], rgb_meta['width'])
@@ -980,7 +998,10 @@ class LazyChmReader:
             return out
         if data.ndim == 2:
             data = data[None]
-        data = data[:C].astype(np.float32)
+        if self.lidar_bands is not None:
+            data = data[[b - 1 for b in self.lidar_bands]].astype(np.float32)
+        else:
+            data = data[:C].astype(np.float32)
 
         if self.lidar_norm == 'minmax':
             # idêntico ao treino: min-max com as estatísticas do treino, clip
@@ -1525,11 +1546,11 @@ def restore_args_from_checkpoint(args, ckpt):
         return args, False
 
     restored = [
-        'arch', 'fusion', 'dist_guided', 'base_channels', 'num_classes',
+        'arch', 'fusion', 'dist_guided', 'concat_reg_to_seg', 'base_channels', 'num_classes',
         'task', 'task_multitask', 'task_classification', 'task_regression',
         'multitask', 'ignore_index', 'ignore_class_value',
         'effective_ignore_index', 'label_shift',
-        'latefusion', 'lidar_channels', 'norm_values',
+        'latefusion', 'lidar_channels', 'norm_values', 'rgb_bands', 'lidar_bands',
         'patch_size', 'rgb_resolution', 'chm_resolution',
         'rgb_norm', 'rgb_mean', 'rgb_std', 'rgb_min', 'rgb_max', 'rgb_norm_const',
         'lidar_norm', 'lidar_minmax_scope', 'lidar_min', 'lidar_max',
@@ -1613,7 +1634,8 @@ def predict(args):
                             rgb_std=getattr(args, 'rgb_std', None),
                             rgb_min=getattr(args, 'rgb_min', None),
                             rgb_max=getattr(args, 'rgb_max', None),
-                            rgb_norm_const=getattr(args, 'rgb_norm_const', None))
+                            rgb_norm_const=getattr(args, 'rgb_norm_const', None),
+                            rgb_bands=getattr(args, 'rgb_bands', None))
     print(f"Imagem: {reader.rows} × {reader.cols} px  |  {reader.bands} bandas "
           f"| RGB norm={reader.rgb_norm}")
 
@@ -1666,6 +1688,7 @@ def predict(args):
             lidar_norm     = lidar_norm,
             lidar_min      = getattr(args, 'lidar_min', None),
             lidar_max      = getattr(args, 'lidar_max', None),
+            lidar_bands    = getattr(args, 'lidar_bands', None),
         )
 
     # ── 7c. Prepara state_dict e infere dimensões do modelo ───

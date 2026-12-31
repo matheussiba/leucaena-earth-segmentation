@@ -628,8 +628,8 @@ def process_itc_rasterization(
     lidar_cov = None
     if chm_path:
         print(
-            f"\n2b. Lendo CHM+INT para filtrar classe {chm_filter_class} "
-            f"(so onde ha LiDAR: INT>0 e CHM<={chm_min_m} -> classe 0)..."
+            f"\n2b. Lendo CHM + banda {intensity_band} (cobertura LiDAR) para filtrar classe {chm_filter_class} "
+            f"(so onde ha LiDAR: B{intensity_band}>0 e CHM<={chm_min_m} -> classe 0)..."
         )
         chm, inten = _load_chm_intensity_on_grid(
             chm_path, height, width, transform, crs,
@@ -637,7 +637,7 @@ def process_itc_rasterization(
         )
         lidar_cov = inten > 0
         print(f"   CHM: min={float(np.nanmin(chm)):.2f} max={float(np.nanmax(chm)):.2f} m")
-        print(f"   cobertura LiDAR (INT>0): {100.0 * float(lidar_cov.mean()):.2f}% da cena")
+        print(f"   cobertura LiDAR (B{intensity_band}>0): {100.0 * float(lidar_cov.mean()):.2f}% da cena")
 
     for split_name, split_data in splits.items():
         print(f"\nProcessando conjunto de {split_name.upper()}...")

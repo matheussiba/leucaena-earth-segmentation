@@ -36,8 +36,10 @@ param(
     [string]$Root = "",
     [switch]$mask,
     [string]$maskGpkg = "",
-    [ValidateSet("all", "patches", "architectures", "eval_only")]
+    [ValidateSet("all", "patches", "architectures", "ablation", "paper_ablation", "eval_only")]
     [string]$Stage = "all",
+    [switch]$IncludeAblation,
+    [switch]$IncludePaperAblation,
     [string]$BatchId = "",
     [string]$run = "run-001",
     [string]$profile = "lab",
@@ -46,9 +48,11 @@ param(
     [string]$PatchSizes = "128,192,256,512",
     [int]$RefPatchSize = 256,
     [string]$Architectures = "manet,unet,unetplusplus,linknet,BPATUNet,resunet",
+    [string]$AblationArch = "manet",
     [int]$Epochs = 0,
     [int]$EpochsPatch = 30,
     [int]$EpochsArch = 20,
+    [int]$EpochsAblation = 20,
     [int]$PhysicalBatchSize = 4,
     [int]$EffectiveBatchSize = 4,
     [double]$LabelSmoothing = 0.1,
@@ -62,6 +66,7 @@ param(
     [switch]$DryRun,
     [switch]$SmokeTest,
     [switch]$AllowResume,
+    [switch]$Resume,
     [switch]$SkipPredict,
     [switch]$SkipPost
 )
@@ -154,6 +159,7 @@ $gradAccum = [int]($EffectiveBatchSize / $PhysicalBatchSize)
 if ($Epochs -gt 0) {
     $EpochsPatch = $Epochs
     $EpochsArch = $Epochs
+    $EpochsAblation = $Epochs
 }
 
 # ---- Modo SmokeTest (1 epoca, poucos steps, validacao end-to-end) ------------
@@ -167,11 +173,27 @@ if ($SmokeTest) {
     }
     $EpochsPatch = 1
     $EpochsArch = 1
+    $EpochsAblation = 1
+}
+
+if ($Resume) {
+    $AllowResume = $true
 }
 
 if ([string]::IsNullOrWhiteSpace($BatchId)) {
-    $prefix = if ($SmokeTest) { "smoke" } else { "igarss" }
-    $BatchId = "${prefix}_${stamp}"
+    if ($Resume) {
+        $latestBatch = Get-ChildItem -Path $expRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne "_batch_logs" -and (Test-Path (Join-Path $_.FullName "batch_manifest.json")) } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($null -ne $latestBatch) {
+            $BatchId = $latestBatch.Name
+        } else {
+            throw "-Resume pedido sem -BatchId, mas nenhum batch anterior com batch_manifest.json foi encontrado em $expRoot."
+        }
+    } else {
+        $prefix = if ($SmokeTest) { "smoke" } else { "igarss" }
+        $BatchId = "${prefix}_${stamp}"
+    }
 }
 
 $batchDir = Join-Path $expRoot $BatchId
@@ -193,7 +215,14 @@ $archList = @($Architectures.Split(",") | ForEach-Object { $_.Trim() } | Where-O
 
 $baseYamlText = Get-Content -Raw -Encoding UTF8 $refYaml
 
-function Build-ControlledYaml([string]$arch, [int]$patchPx, [int]$epCount) {
+function Build-ControlledYaml(
+    [string]$arch,
+    [int]$patchPx,
+    [int]$epCount,
+    [string]$rgbBands = "",
+    [string]$lidarBands = "",
+    [string]$latefusionOverride = ""
+) {
     $y = $baseYamlText
     $y = Set-OrInsertYamlScalar $y "network" $arch
     $y = Set-OrInsertYamlScalar $y "patch_size" "$patchPx"
@@ -205,6 +234,22 @@ function Build-ControlledYaml([string]$arch, [int]$patchPx, [int]$epCount) {
     $y = Set-OrInsertYamlScalar $y "seed" "$Seed"
     $y = Set-OrInsertYamlScalar $y "cudnn_benchmark" "false"
     $y = Set-OrInsertYamlScalar $y "reg_mask_source" "symmetric_band"
+    if (-not [string]::IsNullOrWhiteSpace($latefusionOverride)) {
+        $y = Set-OrInsertYamlScalar $y "latefusion" $latefusionOverride
+        if ($latefusionOverride -eq "false") {
+            $y = Set-OrInsertYamlScalar $y "lidar_channels" "0"
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($rgbBands)) {
+        $rbCount = @($rgbBands.Split(",") | Where-Object { $_.Trim() }).Count
+        $y = Set-OrInsertYamlScalar $y "channels" "$rbCount"
+        $y = Set-OrInsertYamlScalar $y "rgb_bands" "`"$rgbBands`""
+    }
+    if (-not [string]::IsNullOrWhiteSpace($lidarBands)) {
+        $lbCount = @($lidarBands.Split(",") | Where-Object { $_.Trim() }).Count
+        $y = Set-OrInsertYamlScalar $y "lidar_channels" "$lbCount"
+        $y = Set-OrInsertYamlScalar $y "lidar_bands" "`"$lidarBands`""
+    }
     if ($SmokeTest) {
         $y = Set-OrInsertYamlScalar $y "warmup_epochs" "1"
         $y = Set-ExtraArgValue $y "--samples" "16"
@@ -214,97 +259,7 @@ function Build-ControlledYaml([string]$arch, [int]$patchPx, [int]$epCount) {
     return $y
 }
 
-# ---- Monta a fila sequencial de experimentos ---------------------------------
-$jobs = @()
-
-if ($Stage -in @("all", "patches")) {
-    foreach ($px in $patchList) {
-        $slug = Get-ExperimentSlug $baseYamlText $px
-        $expRel = "$BatchId/01_patch_study/$PatchStudyArch/$slug"
-        $jobs += [PSCustomObject]@{
-            StageGroup = "01_patch_study"
-            Network    = $PatchStudyArch
-            PatchSize  = $px
-            Epochs     = $EpochsPatch
-            ExpRel     = $expRel
-            YamlText   = (Build-ControlledYaml $PatchStudyArch $px $EpochsPatch)
-        }
-    }
-}
-
-if ($Stage -in @("all", "architectures")) {
-    foreach ($arch in $archList) {
-        $slug = Get-ExperimentSlug $baseYamlText $RefPatchSize
-        $expRel = "$BatchId/02_arch_benchmark/$arch/$slug"
-        $jobs += [PSCustomObject]@{
-            StageGroup = "02_arch_benchmark"
-            Network    = $arch
-            PatchSize  = $RefPatchSize
-            Epochs     = $EpochsArch
-            ExpRel     = $expRel
-            YamlText   = (Build-ControlledYaml $arch $RefPatchSize $EpochsArch)
-        }
-    }
-}
-
-Write-BatchLog "============================================================"
-Write-BatchLog " IGARSS CONTROLLED BATCH  BatchId=$BatchId  Stage=$Stage"
-Write-BatchLog " AOI=$aoi  mask=$mask  profile=$profile  runtime=$runtime"
-Write-BatchLog " PHD_RUN_ROOT=$root"
-Write-BatchLog " RefYaml=$refYaml"
-Write-BatchLog " Batch: physical=$PhysicalBatchSize x accum=$gradAccum => effective=$EffectiveBatchSize"
-Write-BatchLog " Seed=$Seed  LabelSmoothing=$LabelSmoothing  SmokeTest=$SmokeTest  DryRun=$DryRun"
-Write-BatchLog " Jobs agendados: $($jobs.Count)"
-Write-BatchLog "============================================================"
-
-# ---- Verifica protecao contra sobrescrita e grava experiment.yaml ------------
-foreach ($job in $jobs) {
-    $expDir = Join-Path $expRoot ($job.ExpRel -replace '/', '\')
-    $runTargetDir = Join-Path $expDir $run
-    if ((Test-Path (Join-Path $runTargetDir "run.yaml")) -and (-not $AllowResume) -and (-not $DryRun)) {
-        throw "Execucao anterior detectada em $runTargetDir. Use novo -BatchId (padrao automatico) ou passe -AllowResume."
-    }
-    New-Item -ItemType Directory -Force -Path $expDir | Out-Null
-    $destYaml = Join-Path $expDir "experiment.yaml"
-    [System.IO.File]::WriteAllText($destYaml, $job.YamlText, [System.Text.UTF8Encoding]::new($false))
-    Write-BatchLog "[yaml] preparado: $($job.ExpRel)/experiment.yaml (arch=$($job.Network), patch=$($job.PatchSize), ep=$($job.Epochs))"
-}
-
-# Salva manifesto do batch para auditoria
-$manifestObj = [ordered]@{
-    batch_id             = $BatchId
-    started_at           = (Get-Date -Format o)
-    aoi                  = $aoi
-    masked               = [bool]$mask
-    stage                = $Stage
-    smoke_test           = [bool]$SmokeTest
-    dry_run              = [bool]$DryRun
-    profile              = $profile
-    runtime              = $runtime
-    physical_batch_size  = $PhysicalBatchSize
-    grad_accum_steps     = $gradAccum
-    effective_batch_size = $EffectiveBatchSize
-    label_smoothing      = $LabelSmoothing
-    seed                 = $Seed
-    patch_sizes          = $patchList
-    ref_patch_size       = $RefPatchSize
-    architectures        = $archList
-    epochs_patch_study   = $EpochsPatch
-    epochs_arch_bench    = $EpochsArch
-    jobs                 = @($jobs | ForEach-Object {
-        [ordered]@{
-            stage_group = $_.StageGroup
-            network     = $_.Network
-            patch_size  = $_.PatchSize
-            epochs      = $_.Epochs
-            experiment  = $_.ExpRel
-            run         = $run
-        }
-    })
-}
-$manifestPath = Join-Path $batchDir "batch_manifest.json"
-($manifestObj | ConvertTo-Json -Depth 6) | Set-Content -Path $manifestPath -Encoding UTF8
-
+# ---- Helpers de retomada segura (crash-safe) e selecao do melhor patch -------
 $runCmd = Join-Path $repoRoot "run.cmd"
 function Invoke-Phd {
     param([Parameter(Mandatory = $true)][string[]]$ArgsList)
@@ -320,56 +275,382 @@ function Invoke-Phd {
     }
 }
 
+function Test-RunYamlPhaseFinished([string]$runYamlPath, [string]$phaseName) {
+    if (-not (Test-Path $runYamlPath)) { return $false }
+    $lines = Get-Content -Path $runYamlPath -Encoding UTF8 -ErrorAction SilentlyContinue
+    $inPhase = $false
+    foreach ($ln in $lines) {
+        if ($ln -match ("^\s{2}" + [regex]::Escape($phaseName) + "\s*:\s*$")) {
+            $inPhase = $true
+            continue
+        }
+        if ($inPhase) {
+            if ($ln -match "^\s{0,2}[A-Za-z0-9_]+\s*:") {
+                $inPhase = $false
+            } elseif ($ln -match "^\s{4,}finished\s*:\s*\S+") {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Test-JobPhaseDone([string]$expRel, [string]$phaseName) {
+    if ($DryRun) { return $false }
+    $rd = Join-Path (Join-Path $expRoot ($expRel -replace '/', '\')) $run
+    $ry = Join-Path $rd "run.yaml"
+    if (-not (Test-RunYamlPhaseFinished $ry $phaseName)) { return $false }
+    if ($phaseName -eq "train") {
+        $wdir = Join-Path $rd "models"
+        $hasPth = @(Get-ChildItem -Path $wdir -Recurse -Filter "*.pth" -ErrorAction SilentlyContinue).Count -gt 0
+        return $hasPth
+    }
+    if ($phaseName -eq "predict") {
+        $pdir = Join-Path (Join-Path $rd "predictions") $aoi
+        return ((Test-Path (Join-Path $pdir "pred_class.tif")) -or (Test-Path (Join-Path $pdir "pred_dist.tif")))
+    }
+    if ($phaseName -eq "postprocess") {
+        $pdir = Join-Path (Join-Path $rd "predictions") $aoi
+        return (Test-Path (Join-Path $pdir "pred_reg_post_mask.tif"))
+    }
+    return $true
+}
+
+function Select-BestPatchFromStage1($stage1Jobs, [int]$fallbackPx) {
+    $selPath = Join-Path $batchDir "selected_patch_size.json"
+    if ($DryRun) {
+        Write-BatchLog "[patch-select][dry-run] Usando -RefPatchSize=$fallbackPx px como simulacao do vencedor do Estagio 1."
+        return $fallbackPx
+    }
+    $pyHelper = @'
+import json, sys
+from pathlib import Path
+
+exp_root = Path(sys.argv[1])
+aoi = sys.argv[2]
+run_name = sys.argv[3]
+fallback_px = int(sys.argv[4])
+out_json = Path(sys.argv[5])
+pairs = sys.argv[6:]  # "px=expRel"
+
+ranking = []
+for item in pairs:
+    px_s, exp_rel = item.split("=", 1)
+    px = int(px_s)
+    rd = exp_root / exp_rel / run_name
+    eval_j = rd / "predictions" / aoi / "evaluation_holdout.json"
+    score = None
+    metric_used = None
+    if eval_j.is_file():
+        data = json.loads(eval_j.read_text(encoding="utf-8"))
+        sm = data.get("summary_metrics_holdout") or {}
+        if sm.get("reg_post_holdout_f1") is not None:
+            score = float(sm["reg_post_holdout_f1"])
+            metric_used = "reg_post_holdout_f1"
+        elif sm.get("seg_holdout_f1") is not None:
+            score = float(sm["seg_holdout_f1"])
+            metric_used = "seg_holdout_f1"
+    ranking.append({"patch_size": px, "experiment": exp_rel, "score": score, "metric": metric_used})
+
+valid = [r for r in ranking if r["score"] is not None]
+if valid:
+    valid.sort(key=lambda r: (r["score"], -abs(r["patch_size"] - fallback_px)), reverse=True)
+    winner = valid[0]["patch_size"]
+    reason = f"best {valid[0]['metric']}={valid[0]['score']:.4f}"
+else:
+    winner = fallback_px
+    reason = "fallback (nenhuma metrica holdout disponivel)"
+
+payload = {"selected_patch_size": winner, "reason": reason, "ranking": ranking}
+out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+print(winner)
+'@
+    $argsList = @("-c", $pyHelper, $expRoot, $aoi, $run, "$fallbackPx", $selPath)
+    foreach ($j in $stage1Jobs) {
+        $argsList += "$($j.PatchSize)=$($j.ExpRel)"
+    }
+    $winnerStr = (& python @argsList | Select-Object -Last 1).Trim()
+    $winnerPx = [int]$winnerStr
+    Write-BatchLog "[patch-select] Patch vencedor do Estagio 1: ${winnerPx} px (salvo em $selPath)"
+    return $winnerPx
+}
+
 $common = @("-aoi", $aoi, "-root", $root, "-run", $run, "-profile", $profile, "-runtime", $runtime)
 if ($mask) { $common += "-mask" }
 if ($maskGpkg) { $common += @("-maskGpkg", $maskGpkg) }
 
-# ---- 0) Preparar dados (lidar / resolve / labels espacial v2) UMA vez --------
-if ($Stage -ne "eval_only" -and $jobs.Count -gt 0) {
-    $firstExp = $jobs[0].ExpRel
-    Write-BatchLog "=== ETAPA 0: PREP (lidar / resolve / labels espacial) via $firstExp ==="
+$allScheduledJobs = @()
+$manifestPath = Join-Path $batchDir "batch_manifest.json"
+function Save-BatchManifest([int]$selectedPx) {
+    $manifestObj = [ordered]@{
+        batch_id             = $BatchId
+        updated_at           = (Get-Date -Format o)
+        aoi                  = $aoi
+        masked               = [bool]$mask
+        stage                = $Stage
+        smoke_test           = [bool]$SmokeTest
+        dry_run              = [bool]$DryRun
+        resume_mode          = [bool]$AllowResume
+        profile              = $profile
+        runtime              = $runtime
+        physical_batch_size  = $PhysicalBatchSize
+        grad_accum_steps     = $gradAccum
+        effective_batch_size = $EffectiveBatchSize
+        label_smoothing      = $LabelSmoothing
+        seed                 = $Seed
+        patch_sizes          = $patchList
+        selected_patch_size  = $selectedPx
+        architectures        = $archList
+        epochs_patch_study   = $EpochsPatch
+        epochs_arch_bench    = $EpochsArch
+        epochs_ablation      = $EpochsAblation
+        jobs                 = @($allScheduledJobs | ForEach-Object {
+            [ordered]@{
+                stage_group = $_.StageGroup
+                network     = $_.Network
+                patch_size  = $_.PatchSize
+                epochs      = $_.Epochs
+                experiment  = $_.ExpRel
+                run         = $run
+            }
+        })
+    }
+    ($manifestObj | ConvertTo-Json -Depth 6) | Set-Content -Path $manifestPath -Encoding UTF8
+}
 
+function Prepare-And-Run-Jobs($jobList) {
+    $okLocal = 0
+    $failLocal = 0
+    $skipLocal = 0
+    foreach ($job in $jobList) {
+        $exp = $job.ExpRel
+        $expDir = Join-Path $expRoot ($exp -replace '/', '\')
+        $runTargetDir = Join-Path $expDir $run
+        if ((Test-Path (Join-Path $runTargetDir "run.yaml")) -and (-not $AllowResume) -and (-not $DryRun)) {
+            throw "Execucao anterior detectada em $runTargetDir. Use novo -BatchId (padrao automatico) ou passe -Resume."
+        }
+        New-Item -ItemType Directory -Force -Path $expDir | Out-Null
+        $destYaml = Join-Path $expDir "experiment.yaml"
+        if (-not ($AllowResume -and (Test-Path $destYaml))) {
+            [System.IO.File]::WriteAllText($destYaml, $job.YamlText, [System.Text.UTF8Encoding]::new($false))
+            Write-BatchLog "[yaml] preparado: $exp/experiment.yaml (arch=$($job.Network), patch=$($job.PatchSize), ep=$($job.Epochs))"
+        }
+
+        $taskKind = (Get-YamlScalar $job.YamlText "task" "multitask").ToLowerInvariant()
+        $needTrain = -not (Test-JobPhaseDone $exp "train")
+        $needPred  = (-not $SkipPredict) -and (-not (Test-JobPhaseDone $exp "predict"))
+        $needPost  = (-not $SkipPost) -and (-not $SkipPredict) -and ($taskKind -ne "classification") -and (-not (Test-JobPhaseDone $exp "postprocess"))
+
+        if ((-not $needTrain) -and (-not $needPred) -and (-not $needPost)) {
+            Write-BatchLog "[SKIP] [$($job.StageGroup)] $exp (run=$run) ja totalmente concluido."
+            $skipLocal += 1
+            $okLocal += 1
+            continue
+        }
+
+        $t0Job = Get-Date
+        Write-BatchLog "=== EXECUTANDO [$($job.StageGroup)] $exp (run=$run | train=$needTrain pred=$needPred post=$needPost) ==="
+        try {
+            if ($needTrain) {
+                Invoke-Phd -ArgsList (@("train", "-experiment", $exp) + $common)
+            } else {
+                Write-BatchLog "  [SKIP] train ja concluido para $exp"
+            }
+            if ($needPred) {
+                Invoke-Phd -ArgsList (@("predict", "-experiment", $exp) + $common)
+            } elseif (-not $SkipPredict) {
+                Write-BatchLog "  [SKIP] predict ja concluido para $exp"
+            }
+            if ($needPost) {
+                Invoke-Phd -ArgsList (@("post", "-experiment", $exp) + $common)
+            } elseif (-not $SkipPost -and -not $SkipPredict -and $taskKind -ne "classification") {
+                Write-BatchLog "  [SKIP] post ja concluido para $exp"
+            }
+            $dtMin = [math]::Round(((Get-Date) - $t0Job).TotalMinutes, 2)
+            Write-BatchLog "[OK] $exp concluido em ${dtMin} min"
+            $okLocal += 1
+        } catch {
+            $dtMin = [math]::Round(((Get-Date) - $t0Job).TotalMinutes, 2)
+            Write-BatchLog "[FAIL] $exp apos ${dtMin} min :: $($_.Exception.Message)"
+            $failLocal += 1
+        }
+    }
+    return @{ Ok = $okLocal; Fail = $failLocal; Skipped = $skipLocal }
+}
+
+# ---- Monta Estagio 1 (Patches) -----------------------------------------------
+$stage1Jobs = @()
+if ($Stage -in @("all", "patches")) {
+    foreach ($px in $patchList) {
+        $slug = Get-ExperimentSlug $baseYamlText $px
+        $expRel = "$BatchId/01_patch_study/$PatchStudyArch/$slug"
+        $stage1Jobs += [PSCustomObject]@{
+            StageGroup = "01_patch_study"
+            Network    = $PatchStudyArch
+            PatchSize  = $px
+            Epochs     = $EpochsPatch
+            ExpRel     = $expRel
+            YamlText   = (Build-ControlledYaml $PatchStudyArch $px $EpochsPatch)
+        }
+    }
+}
+
+Write-BatchLog "============================================================"
+Write-BatchLog " IGARSS CONTROLLED BATCH  BatchId=$BatchId  Stage=$Stage  Resume=$AllowResume"
+Write-BatchLog " AOI=$aoi  mask=$mask  profile=$profile  runtime=$runtime"
+Write-BatchLog " PHD_RUN_ROOT=$root"
+Write-BatchLog " RefYaml=$refYaml"
+Write-BatchLog " Batch: physical=$PhysicalBatchSize x accum=$gradAccum => effective=$EffectiveBatchSize"
+Write-BatchLog " Seed=$Seed  LabelSmoothing=$LabelSmoothing  SmokeTest=$SmokeTest  DryRun=$DryRun"
+Write-BatchLog "============================================================"
+
+# ---- 0) Preparar dados (lidar / resolve / labels espacial v2) UMA vez --------
+$prepMarker = Join-Path $batchDir "prep_done.json"
+$needPrep = ($Stage -ne "eval_only") -and (-not ($AllowResume -and (Test-Path $prepMarker) -and (-not $ForceLidar) -and (-not $ForceResolve)))
+if ($needPrep) {
+    $prepExpRel = if ($stage1Jobs.Count -gt 0) { $stage1Jobs[0].ExpRel } else { "$BatchId/_prep" }
+    $prepExpDir = Join-Path $expRoot ($prepExpRel -replace '/', '\')
+    New-Item -ItemType Directory -Force -Path $prepExpDir | Out-Null
+    $prepYamlPath = Join-Path $prepExpDir "experiment.yaml"
+    if (-not (Test-Path $prepYamlPath)) {
+        $py0 = if ($stage1Jobs.Count -gt 0) { $stage1Jobs[0].YamlText } else { Build-ControlledYaml $PatchStudyArch $RefPatchSize $EpochsArch }
+        [System.IO.File]::WriteAllText($prepYamlPath, $py0, [System.Text.UTF8Encoding]::new($false))
+    }
+    Write-BatchLog "=== ETAPA 0: PREP (lidar / resolve / labels espacial) via $prepExpRel ==="
     if (-not $SkipLidar) {
         $la = @("lidar", "-aoi", $aoi, "-root", $root, "-lidarEngine", $lidarEngine)
         if ($ForceLidar) { $la += "-forceLidar" }
         Invoke-Phd -ArgsList $la
     }
-
-    $ra = @("resolve", "-experiment", $firstExp) + $common
+    $ra = @("resolve", "-experiment", $prepExpRel) + $common
     if ($ForceResolve) { $ra += "-forceResolve" }
     Invoke-Phd -ArgsList $ra
-
     if (-not $SkipLabels) {
-        Invoke-Phd -ArgsList (@("labels", "-experiment", $firstExp) + $common)
+        Invoke-Phd -ArgsList (@("labels", "-experiment", $prepExpRel) + $common)
     }
+    if (-not $DryRun) {
+        (@{ completed_at = (Get-Date -Format o); aoi = $aoi } | ConvertTo-Json) | Set-Content -Path $prepMarker -Encoding UTF8
+    }
+} elseif ($Stage -ne "eval_only") {
+    Write-BatchLog "[SKIP] ETAPA 0 (PREP) ja concluida anteriormente ($prepMarker)."
 }
 
-# ---- 1 & 2) Execucao sequencial dos experimentos -----------------------------
 $okCount = 0
 $failCount = 0
-foreach ($job in $jobs) {
-    $exp = $job.ExpRel
-    $t0Job = Get-Date
-    Write-BatchLog "=== EXECUTANDO [$($job.StageGroup)] $exp (run=$run) ==="
+
+# ---- Executa Estagio 1 (Patches) e seleciona automaticamente o patch vencedor --
+$selectedPatchPx = $RefPatchSize
+$selPatchFile = Join-Path $batchDir "selected_patch_size.json"
+if ($stage1Jobs.Count -gt 0) {
+    $allScheduledJobs += $stage1Jobs
+    Save-BatchManifest $selectedPatchPx
+    $r1 = Prepare-And-Run-Jobs $stage1Jobs
+    $okCount += $r1.Ok
+    $failCount += $r1.Fail
+    $selectedPatchPx = Select-BestPatchFromStage1 $stage1Jobs $RefPatchSize
+} elseif (Test-Path $selPatchFile) {
     try {
-        Invoke-Phd -ArgsList (@("train", "-experiment", $exp) + $common)
-        if (-not $SkipPredict) {
-            Invoke-Phd -ArgsList (@("predict", "-experiment", $exp) + $common)
+        $spObj = Get-Content -Raw -Encoding UTF8 $selPatchFile | ConvertFrom-Json
+        if ($spObj.selected_patch_size) {
+            $selectedPatchPx = [int]$spObj.selected_patch_size
+            Write-BatchLog "[patch-select] Carregado patch vencedor salvo em ${selPatchFile}: ${selectedPatchPx} px"
         }
-        if (-not $SkipPost -and (-not $SkipPredict)) {
-            Invoke-Phd -ArgsList (@("post", "-experiment", $exp) + $common)
-        }
-        $dtMin = [math]::Round(((Get-Date) - $t0Job).TotalMinutes, 2)
-        Write-BatchLog "[OK] $exp concluido em ${dtMin} min"
-        $okCount += 1
     } catch {
-        $dtMin = [math]::Round(((Get-Date) - $t0Job).TotalMinutes, 2)
-        Write-BatchLog "[FAIL] $exp apos ${dtMin} min :: $($_.Exception.Message)"
-        $failCount += 1
+        Write-BatchLog "[patch-select][WARN] Nao leu $selPatchFile; usando -RefPatchSize=$RefPatchSize px"
     }
 }
 
-# ---- 3) Avaliacao Holdout Consolidada + Relatorios do Batch e Global ---------
+# ---- Monta Estagios 2, 3 e 4 usando o patch vencedor ($selectedPatchPx) ------
+$downstreamJobs = @()
+
+if ($Stage -in @("all", "architectures")) {
+    foreach ($arch in $archList) {
+        $slug = Get-ExperimentSlug $baseYamlText $selectedPatchPx
+        $expRel = "$BatchId/02_arch_benchmark/$arch/$slug"
+        $downstreamJobs += [PSCustomObject]@{
+            StageGroup = "02_arch_benchmark"
+            Network    = $arch
+            PatchSize  = $selectedPatchPx
+            Epochs     = $EpochsArch
+            ExpRel     = $expRel
+            YamlText   = (Build-ControlledYaml $arch $selectedPatchPx $EpochsArch)
+        }
+    }
+}
+
+if ($Stage -eq "ablation" -or ($Stage -eq "all" -and $IncludeAblation)) {
+    $ablationCases = @(
+        @{ Name = "ab01-full-opt4-lidar3";       Rgb = "1,2,3,4"; Lidar = "1,2,3"; Lf = "true"  },
+        @{ Name = "ab02-lidar-chm-only";         Rgb = "1,2,3,4"; Lidar = "1";     Lf = "true"  },
+        @{ Name = "ab03-lidar-chm-rpp";          Rgb = "1,2,3,4"; Lidar = "1,2";   Lf = "true"  },
+        @{ Name = "ab04-lidar-chm-groundratio";  Rgb = "1,2,3,4"; Lidar = "1,3";   Lf = "true"  },
+        @{ Name = "ab05-opt4-nolidar";           Rgb = "1,2,3,4"; Lidar = "";      Lf = "false" },
+        @{ Name = "ab06-opt3-drop-nir";          Rgb = "1,2,3";   Lidar = "1,2,3"; Lf = "true"  },
+        @{ Name = "ab07-opt3-drop-blue";         Rgb = "2,3,4";   Lidar = "1,2,3"; Lf = "true"  },
+        @{ Name = "ab08-opt3-drop-green";        Rgb = "1,3,4";   Lidar = "1,2,3"; Lf = "true"  },
+        @{ Name = "ab09-opt3-drop-red";          Rgb = "1,2,4";   Lidar = "1,2,3"; Lf = "true"  }
+    )
+    if ($SmokeTest) {
+        $ablationCases = $ablationCases[0, 1, 5]
+    }
+    foreach ($ac in $ablationCases) {
+        $expRel = "$BatchId/03_band_ablation/$AblationArch/$($ac.Name)-p$selectedPatchPx"
+        $downstreamJobs += [PSCustomObject]@{
+            StageGroup = "03_band_ablation"
+            Network    = $AblationArch
+            PatchSize  = $selectedPatchPx
+            Epochs     = $EpochsAblation
+            ExpRel     = $expRel
+            YamlText   = (Build-ControlledYaml $AblationArch $selectedPatchPx $EpochsAblation $ac.Rgb $ac.Lidar $ac.Lf)
+        }
+    }
+}
+
+if ($Stage -eq "paper_ablation" -or ($Stage -eq "all" -and $IncludePaperAblation)) {
+    $paperCases = @(
+        @{ Name = "pa01-baseline-late-concat";   Task = "multitask";      Fusion = "concat"; Lf = "true";  ConcatReg = "true";  Oversample = "True";  LearnW = "True";  Pre = "true"  },
+        @{ Name = "pa02-fusion-gated";           Task = "multitask";      Fusion = "gated";  Lf = "true";  ConcatReg = "true";  Oversample = "True";  LearnW = "True";  Pre = "true"  },
+        @{ Name = "pa03-fusion-xattn";           Task = "multitask";      Fusion = "xattn";  Lf = "true";  ConcatReg = "true";  Oversample = "True";  LearnW = "True";  Pre = "true"  },
+        @{ Name = "pa04-optical-only-M1";        Task = "multitask";      Fusion = "concat"; Lf = "false"; ConcatReg = "true";  Oversample = "True";  LearnW = "True";  Pre = "true"  },
+        @{ Name = "pa05-seg-only-T2";            Task = "classification"; Fusion = "concat"; Lf = "true";  ConcatReg = "false"; Oversample = "True";  LearnW = "False"; Pre = "true"  },
+        @{ Name = "pa06-aux-reg-noconcat-T3";    Task = "multitask";      Fusion = "concat"; Lf = "true";  ConcatReg = "false"; Oversample = "True";  LearnW = "True";  Pre = "true"  },
+        @{ Name = "pa07-no-oversample-O2";       Task = "multitask";      Fusion = "concat"; Lf = "true";  ConcatReg = "true";  Oversample = "False"; LearnW = "True";  Pre = "true"  },
+        @{ Name = "pa08-fixed-weights-U2";       Task = "multitask";      Fusion = "concat"; Lf = "true";  ConcatReg = "true";  Oversample = "True";  LearnW = "False"; Pre = "true"  },
+        @{ Name = "pa09-no-pretrain-B2";         Task = "multitask";      Fusion = "concat"; Lf = "true";  ConcatReg = "true";  Oversample = "True";  LearnW = "True";  Pre = "false" }
+    )
+    if ($SmokeTest) {
+        $paperCases = $paperCases[0, 1, 5]
+    }
+    foreach ($pc in $paperCases) {
+        $yt = Build-ControlledYaml $AblationArch $selectedPatchPx $EpochsAblation "" "" $pc.Lf
+        $yt = Set-OrInsertYamlScalar $yt "task" $pc.Task
+        $yt = Set-OrInsertYamlScalar $yt "fusion" $pc.Fusion
+        $yt = Set-OrInsertYamlScalar $yt "concat_reg_to_seg" $pc.ConcatReg
+        $yt = Set-OrInsertYamlScalar $yt "pretrained" $pc.Pre
+        $yt = Set-ExtraArgValue $yt "--oversample" "`"$($pc.Oversample)`""
+        $yt = Set-ExtraArgValue $yt "--learn_task_weights" "`"$($pc.LearnW)`""
+        $expRel = "$BatchId/04_paper_ablation/$AblationArch/$($pc.Name)-p$selectedPatchPx"
+        $downstreamJobs += [PSCustomObject]@{
+            StageGroup = "04_paper_ablation"
+            Network    = $AblationArch
+            PatchSize  = $selectedPatchPx
+            Epochs     = $EpochsAblation
+            ExpRel     = $expRel
+            YamlText   = $yt
+        }
+    }
+}
+
+if ($downstreamJobs.Count -gt 0) {
+    $allScheduledJobs += $downstreamJobs
+    Save-BatchManifest $selectedPatchPx
+    Write-BatchLog "=== ESTAGIOS 2/3/4 COM PATCH VENCEDOR = ${selectedPatchPx} px ($($downstreamJobs.Count) jobs) ==="
+    $r2 = Prepare-And-Run-Jobs $downstreamJobs
+    $okCount += $r2.Ok
+    $failCount += $r2.Fail
+}
+
+# ---- 5) Avaliacao Holdout Consolidada + Relatorios do Batch e Global ---------
 Write-BatchLog "=== ETAPA 3: AVALIACAO HOLDOUT E RELATORIOS CONSOLIDADOS ==="
 Invoke-Phd -ArgsList @("eval", "-root", $root)
 

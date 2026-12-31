@@ -19,7 +19,7 @@ IGNORE_INDEX = 255         # pixels outside the mapped area (unlabeled)
 DISCARDED_CLASS = IGNORE_INDEX
 N_OPTICAL_BANDS = 4        # B, G, R, NIR
 BAND_NAMES_OPTICAL = ['BLUE', 'GREEN', 'RED', 'NIR']
-BAND_NAMES_LIDAR = ['CHM', 'INTENSITY']
+BAND_NAMES_LIDAR = ['CHM', 'RET_PER_PULSE', 'GROUND_RATIO']
 
 # --- LiDAR rasterization + dataloader normalisation ---
 # Native resolution (metres) used by PDAL when rasterising LAZ point clouds.
@@ -30,6 +30,8 @@ LIDAR_RASTER_RESOLUTION_M = 1.0
 # CHM beyond LIDAR_CHM_MAX_M is clipped (treetop spikes / building artefacts);
 # INTENSITY beyond LIDAR_INTENSITY_MAX is clipped (raw uint16 sensor range).
 LIDAR_CHM_MAX_M = 50.0
+LIDAR_RET_PER_PULSE_MAX = 10.0
+LIDAR_GROUND_RATIO_MAX = 1.0
 LIDAR_INTENSITY_MAX = 32768.0
 
 # --- Label refinement inside annotated polygons (prep-patches-from-tiles.py) ---

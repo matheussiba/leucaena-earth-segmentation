@@ -1,4 +1,4 @@
-# =============================================================================
+﻿# =============================================================================
 # Orquestrador LiDAR: AOI (NOMENC) -> [CHM, INTENSITY] no pool
 # -----------------------------------------------------------------------------
 # Engines (-Engine):
@@ -31,7 +31,11 @@ param(
     [int]$Workers = 4,       # r|geotrees
     [int]$Threads = 12,      # r|geotrees
     [ValidateSet("perfile", "catalog")]
-    [string]$GeotreesProtocol = "perfile"
+    [string]$GeotreesProtocol = "perfile",
+    [string]$AlsRoot = "",
+    [ValidateSet("structural3", "pulsedensity", "pointdensity", "none")]
+    [string]$AlsProducts = "structural3",
+    [switch]$NoAlsSync
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -70,7 +74,24 @@ if ($Engine -eq "geotrees" -and $ChmMax -eq 120) {
     $ChmMax = 125
 }
 
-# ---- resolve AOI -> optical tiles + laz stems (NOMENC) ----------------------
+# ---- sync sob demanda de O:\ALS_IGC (default: ativo; roda no host) ----------
+if (-not $NoAlsSync) {
+    $syncScript = Join-Path $repoRoot "pipeline\sync_als_igc.py"
+    if (Test-Path $syncScript) {
+        $syncArgs = @($syncScript, "--root", $root, "--aoi", $aoi, "--products", $AlsProducts)
+        if (-not [string]::IsNullOrWhiteSpace($AlsRoot)) {
+            $syncArgs += @("--als-root", $AlsRoot)
+        }
+        if ($Force) { $syncArgs += "--force" }
+        Write-Host "Verificando/sincronizando produtos LiDAR ($AlsProducts) de ALS_IGC (padrao O:\ALS_IGC)..."
+        & python @syncArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[WARN] sync_als_igc.py retornou exit $LASTEXITCODE; continuando com pool local."
+        }
+    }
+}
+
+# ---- resolve AOI -> optical tiles + laz/chm stems (NOMENC) ------------------
 Write-Host "Resolvendo AOI '$aoi' em $root ..."
 $resolveJson = & python (Join-Path $PSScriptRoot "resolve_aoi_lidar.py") --root $root --aoi $aoi
 if ($LASTEXITCODE -ne 0) { throw "resolve_aoi_lidar.py falhou" }
@@ -87,7 +108,10 @@ if ($RGB_CONT -match '[/\\]tiles[/\\](.+)$') {
 } else {
     $RGB_CONT = "/data/tiles/optical/rgbnir"
 }
-if ($info.n_laz -lt 1) { throw "AOI nao resolveu nenhum LAZ (cheque NOMENC_* vs tiles/lidar/raw)." }
+$chmStems = @($info.chm_stems)
+if ($info.n_laz -lt 1 -and $chmStems.Count -lt 1) {
+    throw "AOI nao resolveu nenhum LAZ (tiles/lidar/raw) nem CHM pre-processado (tiles/lidar/products / O:\ALS_IGC)."
+}
 
 $optical = @($info.optical_tiles)
 $lazStems = @($info.laz_stems)
@@ -99,6 +123,7 @@ $RAS_HOST  = $info.paths.rasters -replace '/', '\'
 Write-Host "AOI: $aoi | via $($info.resolved_via) | Engine=$Engine"
 Write-Host "  optical ($($optical.Count)): $($optical -join ', ')"
 Write-Host "  laz     ($($lazStems.Count)): $($lazStems -join ', ')"
+Write-Host "  chm     ($($chmStems.Count)): $($chmStems -join ', ')"
 Write-Host "Mode: $Mode | Force=$Force | Res=$Res | ChmMax=$ChmMax"
 if ($Engine -eq "r" -or $Engine -eq "geotrees") {
     Write-Host "Workers=$Workers | Threads=$Threads | MaxEdge=$MaxEdge m (TIN)"
@@ -115,15 +140,21 @@ function Get-TileLaz([string]$tile) {
     return @($lazStems | Where-Object { $_ -eq $tile -or $_.StartsWith(("{0}-" -f $tile)) })
 }
 
+function Get-TileChm([string]$tile) {
+    return @($chmStems | Where-Object { $_ -eq $tile -or $_.StartsWith(("{0}-" -f $tile)) })
+}
+
 function Test-Aoi-R-Products {
-    foreach ($stem in $lazStems) {
+    $targetStems = if ($lazStems.Count -gt 0) { $lazStems } else { $chmStems }
+    if ($targetStems.Count -eq 0) { return $false }
+    foreach ($stem in $targetStems) {
         if (-not (Test-Path (Join-Path $PROD_HOST "${stem}_CHM.tif"))) { return $false }
     }
     return $true
 }
 
 # =============================================================================
-# Engine = python  (prep-lidar-scene.py — PDAL antigo, DSM-DTM min)
+# Engine = python  (prep-lidar-scene.py com LAZ; ou align direto se vier de O:\ALS_IGC)
 # =============================================================================
 if ($Engine -eq "python") {
     if ($NoOptical) {
@@ -132,11 +163,8 @@ if ($Engine -eq "python") {
     if ($Mode -eq "align") {
         Write-Host "[WARN] -Engine python nao tem passo align separado (tudo em prep-lidar-scene). Rodando pipeline completo."
     }
-    if ($NoIntensity) {
-        Write-Host "[WARN] -NoIntensity ignorado em -Engine python (prep sempre gera INTENSITY)."
-    }
 
-    Write-Host ("`n[Engine python] prep-lidar-scene.py via Docker (TILES_HOST={0})" -f $env:TILES_HOST)
+    Write-Host ("`n[Engine python] Docker (TILES_HOST={0})" -f $env:TILES_HOST)
 
     foreach ($tile in $optical) {
         $outHost = Join-Path $RAS_HOST ("{0}.tif" -f $tile)
@@ -145,8 +173,50 @@ if ($Engine -eq "python") {
             continue
         }
         $tileLaz = Get-TileLaz $tile
+        $tileChm = Get-TileChm $tile
+        if ($tileChm.Count -gt 0) {
+            # Usa CHMs pre-processados (ex.: transferidos de O:\ALS_IGC -> tiles/lidar/products)
+            $chmGlob = "{0}*_CHM.tif" -f $tile
+            $pyargs = @(
+                "scripts/lidar-products/align_lidar_to_optical.py",
+                "--chm-dir", "/data/tiles/lidar/products",
+                "--chm-glob", $chmGlob,
+                "--optical", ("{0}/{1}.tif" -f $RGB_CONT.TrimEnd('/'), $tile),
+                "--out", ("/data/tiles/lidar/rasters/{0}.tif" -f $tile)
+            )
+            $hasRpp = @(Get-ChildItem -Path $PROD_HOST -Filter ("{0}*_RET_PER_PULSE.tif" -f $tile) -ErrorAction SilentlyContinue).Count -gt 0
+            $hasGr  = @(Get-ChildItem -Path $PROD_HOST -Filter ("{0}*_GROUND_RATIO.tif" -f $tile) -ErrorAction SilentlyContinue).Count -gt 0
+            if (-not $NoIntensity -and $AlsProducts -eq "structural3" -and $hasRpp -and $hasGr) {
+                $pyargs += @(
+                    "--band2-dir", "/data/tiles/lidar/products",
+                    "--band2-glob", ("{0}*_RET_PER_PULSE.tif" -f $tile),
+                    "--band2-name", "RET_PER_PULSE",
+                    "--band3-dir", "/data/tiles/lidar/products",
+                    "--band3-glob", ("{0}*_GROUND_RATIO.tif" -f $tile),
+                    "--band3-name", "GROUND_RATIO"
+                )
+                Write-Host ("  [INFO] {0}: montando 3 bandas estruturais [CHM, RET_PER_PULSE, GROUND_RATIO]" -f $tile)
+            } elseif ($tileLaz.Count -gt 0 -and -not $NoIntensity) {
+                $pyargs += @("--laz-dir", "/data/tiles/lidar/raw", "--laz-names", ($tileLaz -join ","))
+            } elseif (-not $NoIntensity -and $AlsProducts -ne "none" -and $AlsProducts -ne "structural3") {
+                $b2Tag = if ($AlsProducts -eq "pointdensity") { "POINTDENSITY" } else { "PULSEDENSITY" }
+                $pyargs += @(
+                    "--band2-dir", "/data/tiles/lidar/products",
+                    "--band2-glob", ("{0}*_{1}.tif" -f $tile, $b2Tag),
+                    "--band2-name", $b2Tag
+                )
+                Write-Host ("  [INFO] {0}: sem LAZ -> usando {1} (de O:\ALS_IGC) como banda 2" -f $tile, $b2Tag)
+            } else {
+                $pyargs += "--no-intensity"
+            }
+            Write-Host ("  align ALS_IGC {0} ({1} CHM, {2} LAZ)" -f $tile, $tileChm.Count, $tileLaz.Count)
+            docker compose run --rm lidar-align python @pyargs
+            if ($LASTEXITCODE -ne 0) { throw ("align_lidar_to_optical falhou para {0} (exit {1})" -f $tile, $LASTEXITCODE) }
+            Write-Host ("  -> {0}" -f $outHost)
+            continue
+        }
         if ($tileLaz.Count -eq 0) {
-            Write-Host ("  [WARN] nenhum LAZ para tile {0} - pulando" -f $tile)
+            Write-Host ("  [WARN] nenhum LAZ nem CHM para tile {0} - pulando" -f $tile)
             continue
         }
         $lazArgs = @()

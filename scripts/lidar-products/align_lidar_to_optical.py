@@ -46,13 +46,25 @@ def _args():
     p.add_argument("--optical", default=None, help="RGBNIR de referencia (define grade/CRS).")
     p.add_argument("--no-optical", action="store_true",
                    help="Nao alinha; mantem o CHM na grade nativa do LiDAR.")
-    p.add_argument("--out", required=True, help="GeoTIFF 2-band [CHM, INTENSITY] de saida.")
+    p.add_argument("--out", required=True, help="GeoTIFF multi-banda [CHM, RET_PER_PULSE, GROUND_RATIO] ou [CHM, INTENSITY] de saida.")
     p.add_argument("--laz-dir", default=None, help="Pasta com .laz (para gerar INTENSITY via PDAL).")
     p.add_argument("--laz-glob", default="*.la[sz]", help="Padrao dos LAZ (default: %(default)s).")
     p.add_argument("--laz-names", default=None,
                    help="Stems LAZ (virgula) a usar; filtra o pool sem pasta tmp.")
     p.add_argument("--no-intensity", action="store_true",
                    help="Nao gera intensidade; banda 2 = zeros.")
+    p.add_argument("--band2-dir", default=None,
+                   help="Pasta com rasters pre-processados p/ banda 2 (ex.: *_RET_PER_PULSE.tif de O:\\ALS_IGC).")
+    p.add_argument("--band2-glob", default="*_RET_PER_PULSE.tif",
+                   help="Padrao dos rasters de banda 2 em --band2-dir (default: %(default)s).")
+    p.add_argument("--band2-name", default="RET_PER_PULSE",
+                   help="Descricao da banda 2 gravada no GeoTIFF (default: RET_PER_PULSE).")
+    p.add_argument("--band3-dir", default=None,
+                   help="Pasta opcional com rasters pre-processados p/ banda 3 (ex.: *_GROUND_RATIO.tif de O:\\ALS_IGC).")
+    p.add_argument("--band3-glob", default="*_GROUND_RATIO.tif",
+                   help="Padrao dos rasters de banda 3 em --band3-dir (default: %(default)s).")
+    p.add_argument("--band3-name", default="GROUND_RATIO",
+                   help="Descricao da banda 3 gravada no GeoTIFF (default: GROUND_RATIO).")
     p.add_argument("--laz-epsg", type=int, default=None,
                    help="EPSG dos LAZ sem CRS embutido (default: do optico).")
     p.add_argument("--resolution", type=float, default=1.0,
@@ -119,37 +131,43 @@ def _intensity_mosaic(laz_paths, target_epsg, laz_epsg, res, tmp):
     return _build_vrt(int_tifs, os.path.join(tmp, "int_mosaic.vrt"))
 
 
-def _stack_2band(chm_path, int_path, out_path, grid: TileGrid):
+def _stack_bands(band_specs: list[tuple[str, str | None]], out_path: str, grid: TileGrid):
+    """Empilha N bandas float32 (ex.: [CHM, RET_PER_PULSE, GROUND_RATIO] ou [CHM, INTENSITY])."""
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    n_bands = len(band_specs)
     drv = gdal.GetDriverByName("GTiff")
-    ds = drv.Create(out_path, grid.width, grid.height, 2, gdal.GDT_Float32,
+    ds = drv.Create(out_path, grid.width, grid.height, n_bands, gdal.GDT_Float32,
                     options=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER", "PREDICTOR=3"])
     ds.SetGeoTransform(grid.geo_transform)
     ds.SetProjection(grid.projection_wkt)
 
-    chm_ds = gdal.Open(chm_path, gdalconst.GA_ReadOnly)
-    chm = chm_ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
-    chm[np.isclose(chm, NODATA)] = 0.0
-    chm[~np.isfinite(chm)] = 0.0
+    stats = []
+    chm_covered = 0
+    total_px = grid.width * grid.height
+    for idx, (desc, src_path) in enumerate(band_specs, start=1):
+        if src_path is not None:
+            src_ds = gdal.Open(src_path, gdalconst.GA_ReadOnly)
+            arr = src_ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+            arr[np.isclose(arr, NODATA)] = 0.0
+            arr[~np.isfinite(arr)] = 0.0
+            src_ds = None
+        else:
+            arr = np.zeros((grid.height, grid.width), dtype=np.float32)
+        b = ds.GetRasterBand(idx)
+        b.SetDescription(desc)
+        b.SetNoDataValue(NODATA)
+        b.WriteArray(arr)
+        if idx == 1:
+            chm_covered = int((arr > 0).sum())
+            total_px = int(arr.size)
+        stats.append({
+            "band": idx, "name": desc,
+            "min": float(arr.min()), "max": float(arr.max()), "mean": float(arr.mean()),
+        })
 
-    if int_path is not None:
-        int_ds = gdal.Open(int_path, gdalconst.GA_ReadOnly)
-        inten = int_ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
-        inten[np.isclose(inten, NODATA)] = 0.0
-        inten[~np.isfinite(inten)] = 0.0
-        int_ds = None
-    else:
-        inten = np.zeros_like(chm, dtype=np.float32)
-
-    b1 = ds.GetRasterBand(1); b1.SetDescription("CHM"); b1.SetNoDataValue(NODATA); b1.WriteArray(chm)
-    b2 = ds.GetRasterBand(2); b2.SetDescription("INTENSITY"); b2.SetNoDataValue(NODATA); b2.WriteArray(inten)
     ds.FlushCache()
-    ds = None; chm_ds = None
-    return {
-        "chm_min": float(chm.min()), "chm_max": float(chm.max()),
-        "chm_mean": float(chm.mean()), "covered": int((chm > 0).sum()),
-        "total": int(chm.size), "int_max": float(inten.max()),
-    }
+    ds = None
+    return {"bands": stats, "covered": chm_covered, "total": total_px}
 
 
 def main():
@@ -182,8 +200,21 @@ def main():
         grid = _grid_from_tif(chm_grid)
         laz_epsg = a.laz_epsg if a.laz_epsg is not None else grid.epsg_code
 
-    int_grid = None
-    if not a.no_intensity and a.laz_dir:
+    band2_grid = None
+    band2_desc = a.band2_name
+    # Prioriza --band2-dir quando explicitamente fornecido (ex.: RET_PER_PULSE de O:\ALS_IGC);
+    # caso contrario, tenta gerar INTENSITY via PDAL a partir de --laz-dir.
+    if (not a.no_intensity) and a.band2_dir:
+        b2_tifs = sorted(glob.glob(os.path.join(a.band2_dir, a.band2_glob)))
+        if b2_tifs:
+            print(f"Usando {len(b2_tifs)} raster(s) pre-processado(s) para banda 2 ({band2_desc})...")
+            b2_vrt = _build_vrt(b2_tifs, os.path.join(tmp, "band2_mosaic.vrt"))
+            band2_grid = os.path.join(tmp, "band2_grid.tif")
+            _warp(b2_vrt, grid, band2_grid, "near")
+        else:
+            print(f"[WARN] nenhum raster de banda 2 em {a.band2_dir}/{a.band2_glob}; tentando --laz-dir ou zeros.")
+
+    if band2_grid is None and (not a.no_intensity) and a.laz_dir:
         laz_paths = sorted(glob.glob(os.path.join(a.laz_dir, a.laz_glob)))
         if a.laz_names:
             want = {n.strip() for n in a.laz_names.split(",") if n.strip()}
@@ -193,19 +224,37 @@ def main():
             print(f"Gerando INTENSITY de {len(laz_paths)} LAZ (PDAL)...")
             int_vrt = _intensity_mosaic(laz_paths, grid.epsg_code, laz_epsg, a.resolution, tmp)
             if int_vrt is not None:
-                int_grid = os.path.join(tmp, "int_grid.tif")
-                _warp(int_vrt, grid, int_grid, "average")
+                band2_grid = os.path.join(tmp, "int_grid.tif")
+                _warp(int_vrt, grid, band2_grid, "average")
+                band2_desc = "INTENSITY"
         else:
-            print(f"[WARN] nenhum LAZ em {a.laz_dir}; intensidade = zeros.")
-    elif a.no_intensity:
-        print("INTENSITY desativada (--no-intensity): banda 2 = zeros.")
-    else:
-        print("[WARN] sem --laz-dir; intensidade = zeros.")
+            print(f"[WARN] nenhum LAZ em {a.laz_dir}; banda 2 = zeros.")
+    elif band2_grid is None and a.no_intensity:
+        print("Banda 2 desativada (--no-intensity): banda 2 = zeros.")
+    elif band2_grid is None and not a.laz_dir and not a.band2_dir:
+        print("[WARN] sem --laz-dir nem --band2-dir; banda 2 = zeros.")
 
-    m = _stack_2band(chm_grid, int_grid, a.out, grid)
-    print(f"\nLiDAR final -> {a.out}")
-    print(f"CHM: min={m['chm_min']:.2f} max={m['chm_max']:.2f} mean={m['chm_mean']:.3f} m")
-    print(f"INT: max={m['int_max']:.1f}")
+    band_specs: list[tuple[str, str | None]] = [
+        ("CHM", chm_grid),
+        (band2_desc, band2_grid),
+    ]
+
+    if a.band3_dir:
+        b3_tifs = sorted(glob.glob(os.path.join(a.band3_dir, a.band3_glob)))
+        band3_grid = None
+        if b3_tifs:
+            print(f"Usando {len(b3_tifs)} raster(s) pre-processado(s) para banda 3 ({a.band3_name})...")
+            b3_vrt = _build_vrt(b3_tifs, os.path.join(tmp, "band3_mosaic.vrt"))
+            band3_grid = os.path.join(tmp, "band3_grid.tif")
+            _warp(b3_vrt, grid, band3_grid, "near")
+        else:
+            print(f"[WARN] nenhum raster de banda 3 em {a.band3_dir}/{a.band3_glob}; banda 3 = zeros.")
+        band_specs.append((a.band3_name, band3_grid))
+
+    m = _stack_bands(band_specs, a.out, grid)
+    print(f"\nLiDAR final ({len(band_specs)} bandas) -> {a.out}")
+    for bs in m["bands"]:
+        print(f"  B{bs['band']} {bs['name']}: min={bs['min']:.3f} max={bs['max']:.3f} mean={bs['mean']:.3f}")
     print(f"cobertura (CHM>0): {m['covered']:,}/{m['total']:,} "
           f"({100.0 * m['covered'] / max(m['total'], 1):.1f}%)")
 

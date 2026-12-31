@@ -66,16 +66,16 @@ def _binary_scores(pred_pos_1d, gt_pos_1d) -> dict:
     }
 
 
-def _boundary_f1(pred_mask_2d, gt_mask_2d, eval_mask_2d, px_size_m: float, tol_m: float = 1.0) -> float:
-    """Boundary F1 (BF1) estritamente dentro do holdout, com tolerancia em metros."""
+def _boundary_f1_multi(pred_mask_2d, gt_mask_2d, eval_mask_2d, px_size_m: float, tols_m=(1.0, 2.0)) -> list[float]:
+    """Boundary F1 (BF1) no holdout para multiplas tolerancias em uma unica passada de EDT."""
     import numpy as np  # noqa: PLC0415
     from scipy.ndimage import binary_erosion, distance_transform_edt  # noqa: PLC0415
 
     ys, xs = np.nonzero(eval_mask_2d)
     if ys.size == 0:
-        return 0.0
-    tol_px = max(1.0, float(tol_m) / max(float(px_size_m), 1e-6))
-    pad = int(np.ceil(tol_px)) + 2
+        return [0.0 for _ in tols_m]
+    max_tol_px = max(1.0, float(max(tols_m)) / max(float(px_size_m), 1e-6))
+    pad = int(np.ceil(max_tol_px)) + 2
     h, w = eval_mask_2d.shape
     r0, r1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
     c0, c1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
@@ -89,16 +89,24 @@ def _boundary_f1(pred_mask_2d, gt_mask_2d, eval_mask_2d, px_size_m: float, tol_m
     n_gt = int(gt_b.sum())
     n_pr = int(pred_b.sum())
     if n_gt == 0 and n_pr == 0:
-        return 1.0
+        return [1.0 for _ in tols_m]
     if n_gt == 0 or n_pr == 0:
-        return 0.0
+        return [0.0 for _ in tols_m]
 
-    d_to_gt = distance_transform_edt(~gt_b)
-    d_to_pr = distance_transform_edt(~pred_b)
-    bp = float((d_to_gt[pred_b] <= tol_px).mean())
-    br = float((d_to_pr[gt_b] <= tol_px).mean())
-    bf1 = (2.0 * bp * br / (bp + br)) if (bp + br) > 0 else 0.0
-    return round(float(bf1), 6)
+    d_to_gt = distance_transform_edt(~gt_b)[pred_b]
+    d_to_pr = distance_transform_edt(~pred_b)[gt_b]
+    res = []
+    for tm in tols_m:
+        tol_px = max(1.0, float(tm) / max(float(px_size_m), 1e-6))
+        bp = float((d_to_gt <= tol_px).mean())
+        br = float((d_to_pr <= tol_px).mean())
+        bf1 = (2.0 * bp * br / (bp + br)) if (bp + br) > 0 else 0.0
+        res.append(round(float(bf1), 6))
+    return res
+
+
+def _boundary_f1(pred_mask_2d, gt_mask_2d, eval_mask_2d, px_size_m: float, tol_m: float = 1.0) -> float:
+    return _boundary_f1_multi(pred_mask_2d, gt_mask_2d, eval_mask_2d, px_size_m, tols_m=(tol_m,))[0]
 
 
 def _pr_auc_exact(scores_1d, gt_pos_1d) -> float:
@@ -308,8 +316,7 @@ def eval_pred_vs_masks(
     if pred_seg is not None:
         seg_pos_2d = (pred_seg == int(report_class))
         seg_scores = _binary_scores(seg_pos_2d[holdout_mask], gt_holdout_pos)
-        seg_bf1_1m = _boundary_f1(seg_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=1.0)
-        seg_bf1_2m = _boundary_f1(seg_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=2.0)
+        seg_bf1_1m, seg_bf1_2m = _boundary_f1_multi(seg_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tols_m=(1.0, 2.0))
         seg_scene_pct = round(float(100.0 * seg_pos_2d.mean()), 4)
         out.update({
             "seg_holdout_f1": seg_scores["f1"],
@@ -349,8 +356,7 @@ def eval_pred_vs_masks(
     if pred_reg_post is not None:
         rp_pos_2d = (pred_reg_post > 0)
         rp_scores = _binary_scores(rp_pos_2d[holdout_mask], gt_holdout_pos)
-        rp_bf1_1m = _boundary_f1(rp_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=1.0)
-        rp_bf1_2m = _boundary_f1(rp_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tol_m=2.0)
+        rp_bf1_1m, rp_bf1_2m = _boundary_f1_multi(rp_pos_2d, gt_pos_2d, holdout_mask, px_size_m, tols_m=(1.0, 2.0))
         rp_scene_pct = round(float(100.0 * rp_pos_2d.mean()), 4)
         out.update({
             "reg_post_holdout_f1": rp_scores["f1"],
@@ -404,8 +410,7 @@ def eval_pred_vs_masks(
             else:
                 vec_burned = np.zeros((h, w), dtype=np.uint8)
             rv_scores = _binary_scores(vec_burned[holdout_mask] > 0, gt_holdout_pos)
-            rv_bf1_1m = _boundary_f1(vec_burned > 0, gt_pos_2d, holdout_mask, px_size_m, tol_m=1.0)
-            rv_bf1_2m = _boundary_f1(vec_burned > 0, gt_pos_2d, holdout_mask, px_size_m, tol_m=2.0)
+            rv_bf1_1m, rv_bf1_2m = _boundary_f1_multi(vec_burned > 0, gt_pos_2d, holdout_mask, px_size_m, tols_m=(1.0, 2.0))
             rv_scene_pct = round(float(100.0 * (vec_burned > 0).mean()), 4)
             out.update({
                 "reg_vec_holdout_f1": rv_scores["f1"],

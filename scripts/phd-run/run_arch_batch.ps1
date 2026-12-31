@@ -526,9 +526,17 @@ if ($stage1Jobs.Count -gt 0) {
 
 # ---- Monta Estagios 2, 3 e 4 usando o patch vencedor ($selectedPatchPx) ------
 $downstreamJobs = @()
+$hasStage1Baseline = ($stage1Jobs.Count -gt 0) -or (Test-Path $selPatchFile)
+$reuseArchBaseline = $hasStage1Baseline -and ($EpochsArch -eq $EpochsPatch)
+$reuseAblBaseline  = $hasStage1Baseline -and ($EpochsAblation -eq $EpochsPatch) -and ($AblationArch -eq $PatchStudyArch)
+$bothAblations     = ($Stage -eq "all" -and $IncludeAblation -and $IncludePaperAblation)
 
 if ($Stage -in @("all", "architectures")) {
     foreach ($arch in $archList) {
+        if ($reuseArchBaseline -and ($arch -eq $PatchStudyArch)) {
+            Write-BatchLog "[dedup] Estagio 2: pulando '$arch' p${selectedPatchPx} (identico ao baseline ja treinado no Estagio 1 com ${EpochsPatch} epocas)."
+            continue
+        }
         $slug = Get-ExperimentSlug $baseYamlText $selectedPatchPx
         $expRel = "$BatchId/02_arch_benchmark/$arch/$slug"
         $downstreamJobs += [PSCustomObject]@{
@@ -558,6 +566,10 @@ if ($Stage -eq "ablation" -or ($Stage -eq "all" -and $IncludeAblation)) {
         $ablationCases = $ablationCases[0, 1, 5]
     }
     foreach ($ac in $ablationCases) {
+        if ($reuseAblBaseline -and ($ac.Name -eq "ab01-full-opt4-lidar3")) {
+            Write-BatchLog "[dedup] Estagio 3: pulando 'ab01-full-opt4-lidar3' (identico ao baseline do Estagio 1 com ${EpochsPatch} epocas)."
+            continue
+        }
         $expRel = "$BatchId/03_band_ablation/$AblationArch/$($ac.Name)-p$selectedPatchPx"
         $downstreamJobs += [PSCustomObject]@{
             StageGroup = "03_band_ablation"
@@ -586,6 +598,14 @@ if ($Stage -eq "paper_ablation" -or ($Stage -eq "all" -and $IncludePaperAblation
         $paperCases = $paperCases[0, 1, 5]
     }
     foreach ($pc in $paperCases) {
+        if ($reuseAblBaseline -and ($pc.Name -eq "pa01-baseline-late-concat")) {
+            Write-BatchLog "[dedup] Estagio 4: pulando 'pa01-baseline-late-concat' (identico ao baseline do Estagio 1 com ${EpochsPatch} epocas)."
+            continue
+        }
+        if ($bothAblations -and ($pc.Name -eq "pa04-optical-only-M1")) {
+            Write-BatchLog "[dedup] Estagio 4: pulando 'pa04-optical-only-M1' (identico ao 'ab05-opt4-nolidar' do Estagio 3)."
+            continue
+        }
         $yt = Build-ControlledYaml $AblationArch $selectedPatchPx $EpochsAblation "" "" $pc.Lf
         $yt = Set-OrInsertYamlScalar $yt "task" $pc.Task
         $yt = Set-OrInsertYamlScalar $yt "fusion" $pc.Fusion

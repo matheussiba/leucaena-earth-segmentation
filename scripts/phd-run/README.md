@@ -81,35 +81,37 @@ cd <repo>
 Debug / engines / buracos TIN: ver
 [`scripts/lidar-products/README.md`](../lidar-products/README.md).
 
-## Batch multi-rede (patch 256 / 30 ep / run-001)
+## Suite Sequencial Controlada IGARSS (`run_arch_batch.cmd`)
 
-Compara todas as arquiteturas na **mesma AOI** (opcional `-mask`), com o mínimo
-de config. Referencia unica:
+Executa em sequência, **sem sobrescrever execuções anteriores** (cada rodada ganha um `BatchId` datado próprio em `experiments/<BatchId>/`):
 
-`PHD_RUN_ROOT/experiments/experiment-batch.yaml`
-
-(se nao existir, o batch copia o template do repo). Edite epochs/lr/task/
-latefusion/patch **ali**; o nome da pasta e derivado desses campos
-(`latefusion|single` + `task` + `p<patch>`), ex. `latefusion-multitask-p256`.
-O batch gera `experiments/<rede>/<slug>/experiment.yaml` so mudando `network:`,
-prepara lidar/resolve/labels **uma vez**, depois treina + prediz cada rede.
+1. **Preparação única do dataset (`labels.version: 2`)**: divisão 80/20 espacialmente independente por blocos (`spatial_block_m: 512.0`), salvando IDs auditáveis em `polygon_splits.{json,csv}` e máscara simétrica L1 (`±5 m` = 10 m totais) em `ITCs_reg_mask_{train,test}.tif`.
+2. **Estudo controlado de patches (`01_patch_study`)**: MA-Net com patches `128, 192, 256, 512` usando exatamente o mesmo batch efetivo (`effective_batch_size: 4`), `seed: 42`, `label_smoothing: 0.1`, `cudnn_benchmark: false` e pesos homocedásticos (`log_var_reg`, `log_var_seg`) otimizados no SGD.
+3. **Benchmark controlado de arquiteturas (`02_arch_benchmark`)**: `manet, unet, unetplusplus, linknet, BPATUNet, resunet` em `256 px` sob as mesmas configurações e salvando metadados transparentes de encoder/inicialização em `config.json` e `config.yaml`.
+4. **Avaliação Holdout Real (20% teste, 0% treino)**: avalia separadamente `Segmentation Head` (`pred_class.tif`) e `Regression Head` pós-processada/vetorizada (`pred_reg_post_mask.tif` / `pred_reg_post_polygons.gpkg`), gerando `batch_results_holdout.{csv,md}` e atualizando `reports/summary.{csv,md}`.
 
 ```powershell
 cd <repo>
 
-# padrao: unet, unetplusplus, manet, linknet, BPATUNet, resunet
-.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask
+# 1. Smoke test rapido (1 epoca, 16 amostras treino / 8 val, overlap unico) p/ validar tudo antes do batch completo:
+.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask -SkipLidar -SmokeTest
 
-# so algumas redes / lidar ja pronto
-.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask -SkipLidar -Architectures manet,resunet,unet
+# 2. Dry-run (gera YAMLs e valida todos os comandos sem treinar):
+.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask -SkipLidar -DryRun
 
-# dry-run (so mostra comandos + gera yamls)
-.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask -DryRun
+# 3. Suite completa IGARSS (patches + 6 arquiteturas + avaliacao holdout):
+.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask -SkipLidar -profile lab
+
+# 4. Rodar apenas uma etapa especifica (patches | architectures | eval_only):
+.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask -SkipLidar -Stage patches
+.\run_arch_batch.cmd -aoi 261002-riodaspedras -mask -SkipLidar -Stage architectures
 ```
 
-Saida por rede: `experiments/<rede>/<slug>/run-001/`
-(ex. `.../manet/latefusion-multitask-p256/run-001/` se o YAML tiver
-`latefusion: true`, `task: multitask`, `patch_size: 256`).
+Saída isolada por batch:
+- `experiments/<BatchId>/01_patch_study/manet/latefusion-multitask-p{128,192,256,512}/run-001/`
+- `experiments/<BatchId>/02_arch_benchmark/<rede>/latefusion-multitask-p256/run-001/`
+- `experiments/<BatchId>/batch_results_holdout.md` e `batch_results_holdout.csv`
+- `experiments/_batch_logs/<BatchId>_<aoi>.log`
 
 ## Como rodar (raiz do repo)
 

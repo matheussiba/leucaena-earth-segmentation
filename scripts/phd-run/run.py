@@ -3,28 +3,20 @@ run.py - orquestrador unico do fluxo PhD (pool de tiles + AOI vetorial + registr
 
 UM motor para todas as redes (02_train.py --arch ...), configurado por um
 experiment.yaml nomeado, sobre um POOL central de tiles. Cada fase escreve
-timestamps/metricas no run.yaml do run.
+timestamps, metadados completos de arquitetura/hiperparametros e metricas
+estritamente no HOLDOUT (20% teste) para ambas as cabecas (Segmentation Head
+e Regression Head pos-processada/vetorizada) no run.yaml do run.
 
 Fases:
   lidar     (opcional) CHM+INT via run_lidar (Engine python por default)
   resolve   AOI.gpkg -> VRT rgbnir + VRT lidar + annotations recortado
-  labels    (proc 1) rasteriza rotulos/distancia na grade do AOI
-  train     (proc 2) treina o motor on-the-fly lendo os VRTs do AOI
-  predict   (proc 3) aplica pesos de um run a um AOI (NAO cria run novo)
-  post      (proc 4) pos-processa os rasters de predicao
+  labels    (proc 1) divide espacialmente 80/20 e rasteriza rotulos/distancia/mascara L1
+  train     (proc 2) treina o motor on-the-fly com pesos de tarefa no otimizador
+  predict   (proc 3) aplica pesos de um run a um AOI
+  post      (proc 4) pos-processa e vetoriza a saida da Regression Head + avalia holdout
   report    agrega todos os run.yaml em reports/summary.{md,csv}
-  eval      preenche predictions[].metrics (F1/IoU/P/R/%cena cls foco) nos run.yaml
-  all       lidar(python) -> resolve -> labels -> train -> predict -> post
-
-Config:
-  .env (por PC)            PHD_RUN_ROOT, TRAIN_PROFILE=home|lab, R_BIN (opcional)
-  experiment.yaml          rascunho editavel em experiments/<rede>/<nome>/
-  run-00N/experiment.yaml  snapshot imutavel da config usada naquele run
-
-Exemplos:
-  python scripts/phd-run/run.py train   -aoi 261002-riodaspedras -experiment manet/latefusion-multitask -run run-001
-  python scripts/phd-run/run.py predict -aoi 260515-piracicaba   -experiment manet/latefusion-multitask -run run-001
-  python scripts/phd-run/run.py report
+  eval      recalcula predictions[].metrics (holdout real das 2 cabecas) nos run.yaml
+  all       lidar(python) -> resolve -> labels -> train -> predict -> post -> eval
 """
 from __future__ import annotations
 
@@ -40,13 +32,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(REPO))  # pipeline.aoi_resolve etc.
+sys.path.insert(0, str(REPO))
 import _miniyaml as yaml  # noqa: E402
 
 MANET_DIR = REPO / "scripts" / "manet-latefusion-multitask"
 COMPOSE = HERE / "docker-compose.yml"
 
-# host(sob o root) -> mount no container
+KNOWN_NETWORKS = {"unet", "unetplusplus", "manet", "linknet", "BPATUNet", "resunet"}
+
 MOUNTS = {
     "tiles": "/data/tiles",
     "aois": "/data/aois",
@@ -61,6 +54,14 @@ def _now() -> str:
     return _dt.datetime.now().replace(microsecond=0).isoformat()
 
 
+def _infer_network_from_experiment(experiment: str) -> str:
+    parts = [p for p in experiment.replace("\\", "/").split("/") if p]
+    for p in parts:
+        if p in KNOWN_NETWORKS:
+            return p
+    return parts[0] if parts else "manet"
+
+
 # --------------------------------------------------------------------------- env
 def load_env(repo: Path) -> dict:
     env = {}
@@ -72,7 +73,6 @@ def load_env(repo: Path) -> dict:
                 continue
             k, v = line.split("=", 1)
             env[k.strip()] = v.strip().strip('"').strip("'")
-    # .env tem prioridade sobre o ambiente do processo
     for k in ("PHD_RUN_ROOT", "TRAIN_PROFILE", "R_BIN"):
         if k not in env and os.environ.get(k):
             env[k] = os.environ[k]
@@ -125,7 +125,6 @@ def _run(cmd, cwd=None, dry=False):
 
 
 def _ensure_local_cuda_image() -> None:
-    """Garante imagem local leucaena-segmentation:cuda (nao puxa do Hub)."""
     tip = (
         "Imagem Docker local ausente: leucaena-segmentation:cuda\n"
         "  Na raiz do repo, com Docker Desktop ligado:\n"
@@ -143,7 +142,8 @@ def _ensure_local_cuda_image() -> None:
         sys.exit("[ABORT] " + tip)
 
 
-def docker_run(lay: Layout, profile: str, script_rel: str, args: list, dry=False):
+def docker_run(lay: Layout, profile: str, script_rel: str, args: list,
+               shm_size: str | None = None, dry=False):
     """Roda `python <script_rel> <args>` dentro do container unico."""
     if not dry:
         _ensure_local_cuda_image()
@@ -154,7 +154,7 @@ def docker_run(lay: Layout, profile: str, script_rel: str, args: list, dry=False
     env["DATASETS_HOST"] = str(lay.datasets)
     env["EXPERIMENTS_HOST"] = str(lay.experiments)
     env["REPORTS_HOST"] = str(lay.reports)
-    env["DOCKER_SHM_SIZE"] = "16gb" if profile == "lab" else "8gb"
+    env["DOCKER_SHM_SIZE"] = shm_size or ("16gb" if profile == "lab" else "8gb")
     cmd = ["docker", "compose", "-f", str(COMPOSE), "run", "--rm", "phd-run",
            "python", script_rel] + [str(a) for a in args]
     printable = " ".join(str(c) for c in cmd)
@@ -180,7 +180,7 @@ def load_experiment(lay: Layout, experiment: str) -> dict:
                  f"        crie experiments/{experiment}/experiment.yaml "
                  f"(veja scripts/phd-run/templates/experiment.yaml).")
     cfg = yaml.load(exp_file)
-    cfg.setdefault("network", experiment.split("/")[0])
+    cfg.setdefault("network", _infer_network_from_experiment(experiment))
     return cfg
 
 
@@ -205,33 +205,52 @@ def _preflight_annotation_dns(lay: Layout, cfg: dict) -> None:
             f"[ABORT] {ann.name} tem DN {bad} fora de [1, {ncls - 1}] "
             f"(num_classes={ncls}).\n"
             f"        DNs no arquivo: {dns}\n"
-            f"        Corrija o GPKG (ex. 9→5) ANTES de lidar/labels/train."
+            f"        Corrija o GPKG (ex. 9->5) ANTES de lidar/labels/train."
         )
     print(f"[preflight] annotations OK: DN={dns} (num_classes={ncls})")
 
 
-def config_summary(cfg: dict) -> dict:
-    """Subset plano da config p/ run.yaml / report (nao substitui o snapshot)."""
+def config_summary(cfg: dict, profile: str = "lab") -> dict:
+    """Resumo auditavel completo da config para gravar em run.yaml."""
+    pconf = (cfg.get("profiles", {}) or {}).get(profile, {}) or {}
+    phys_batch = int(cfg.get("batch_size", pconf.get("batch", 4)) or 4)
+    eff_batch = int(cfg.get("effective_batch_size", 0) or 0)
+    grad_accum = int(cfg.get("grad_accum_steps", 1) or 1)
+    if eff_batch > 0 and eff_batch >= phys_batch and eff_batch % phys_batch == 0:
+        grad_accum = eff_batch // phys_batch
+    else:
+        eff_batch = phys_batch * grad_accum
+
     keys = (
         "network", "task", "latefusion", "fusion", "channels", "lidar_channels",
         "num_classes", "report_class", "patch_size", "on_the_fly", "save_patches",
-        "epochs", "lr", "pretrained", "rgb_norm_method", "lidar_norm",
-        "class_weights", "reg_loss", "rgb_resolution", "chm_resolution",
+        "epochs", "lr", "momentum", "weight_decay", "warmup_epochs", "grad_clip",
+        "label_smoothing", "pretrained", "seed", "cudnn_benchmark",
+        "rgb_norm_method", "lidar_norm", "class_weights", "reg_loss",
+        "reg_mask_source", "rgb_resolution", "chm_resolution",
     )
     out = {k: cfg[k] for k in keys if k in cfg}
+    out.setdefault("label_smoothing", 0.1)
+    out.setdefault("seed", 42)
+    out.setdefault("cudnn_benchmark", False)
+    out.setdefault("reg_mask_source", "symmetric_band")
+    out["batch_size_physical"] = phys_batch
+    out["grad_accum_steps"] = grad_accum
+    out["effective_batch_size"] = eff_batch
+
     labels = cfg.get("labels")
     if isinstance(labels, dict):
-        out["labels_version"] = labels.get("version")
-        out["chm_min_m"] = labels.get("chm_min_m")
-        out["chm_filter_class"] = labels.get("chm_filter_class")
+        out["labels_version"] = labels.get("version", 2)
+        out["split_mode"] = labels.get("split_mode", "spatial_block")
+        out["spatial_block_m"] = labels.get("spatial_block_m", 512.0)
+        out["cluster_edge_m"] = labels.get("cluster_edge_m", 10.0)
+        out["reg_outer_anchor_m"] = labels.get("reg_outer_anchor_m", 1.0)
+        out["chm_min_m"] = labels.get("chm_min_m", 4.0)
+        out["chm_filter_class"] = labels.get("chm_filter_class", 1)
     return out
 
 
 def snapshot_experiment(lay: Layout, experiment: str, rd: Path, *, dry: bool = False) -> Path:
-    """Copia o rascunho experiments/.../experiment.yaml -> run-00N/experiment.yaml.
-
-    Imutavel: se o snapshot ja existe, nao sobrescreve (preserva o que o run usou).
-    """
     src = experiment_yaml_path(lay, experiment)
     dst = rd / "experiment.yaml"
     if dry:
@@ -249,7 +268,8 @@ def snapshot_experiment(lay: Layout, experiment: str, rd: Path, *, dry: bool = F
 
 
 def dataset_id(aoi: str, cfg: dict, masked: bool = False) -> str:
-    v = cfg.get("labels", {}).get("version", 1) if isinstance(cfg.get("labels"), dict) else 1
+    lab = cfg.get("labels", {}) if isinstance(cfg.get("labels"), dict) else {}
+    v = lab.get("version", 2)
     did = f"{aoi}__lbl-v{v}"
     if masked:
         did += "__mask"
@@ -261,12 +281,6 @@ def dataset_id(aoi: str, cfg: dict, masked: bool = False) -> str:
 def aoi_mask_path(lay: Layout, aoi: str, cfg: dict, *,
                   want_mask: bool = False,
                   mask_gpkg_cli: str | None = None) -> Path | None:
-    """Resolve mask so sob pedido explicito (-mask / -mask-gpkg).
-
-    Nome: aois/<aoi>-mask.gpkg  (ex.: -aoi 261002-riodaspedras
-    → aois/261002-riodaspedras-mask.gpkg). Outro AOI = outro arquivo.
-    Sem -mask, nao recorta mesmo se o arquivo existir.
-    """
     if not want_mask and not mask_gpkg_cli and not cfg.get("mask_gpkg"):
         return None
     explicit = mask_gpkg_cli or cfg.get("mask_gpkg") or cfg.get("aoi_mask")
@@ -315,7 +329,7 @@ def save_run_yaml(rd: Path, data: dict):
 def stamp(rd: Path, phase: str, field: str, extra: dict | None = None):
     data = load_run_yaml(rd)
     ts = data.setdefault("timestamps", {})
-    if phase in ("build_labels", "train", "predict", "postprocess"):
+    if phase in ("build_labels", "train", "predict", "postprocess", "eval"):
         ts.setdefault(phase, {})[field] = _now()
     else:
         ts[field] = _now()
@@ -324,9 +338,89 @@ def stamp(rd: Path, phase: str, field: str, extra: dict | None = None):
     save_run_yaml(rd, data)
 
 
+def _sync_train_config_json_into_run_yaml(rd: Path):
+    """Sincroniza metadados completos de arquitetura e pesos aprendidos de config.json -> run.yaml."""
+    cfg_json = rd / "config.json"
+    if not cfg_json.is_file():
+        cfg_json = rd / "models" / "config.json"
+    if not cfg_json.is_file():
+        return
+    try:
+        jc = json.loads(cfg_json.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] falha lendo {cfg_json}: {exc}")
+        return
+
+    data = load_run_yaml(rd)
+    am = jc.get("architecture_metadata") or {}
+    tsum = jc.get("training_summary") or {}
+    psplit = jc.get("polygon_split_summary") or {}
+    data["architecture"] = {
+        k: am[k] for k in (
+            "family", "implementation", "encoder_backbone", "encoder_depth",
+            "initialization", "uses_imagenet_weights", "decoder_attention",
+            "trainable_parameters_total", "trainable_parameters_optical_branch",
+            "trainable_parameters_lidar_branch", "trainable_parameters_fusion_and_heads",
+        ) if k in am and am[k] is not None
+    }
+    if tsum:
+        data["training_summary"] = {k: v for k, v in tsum.items() if v is not None}
+    if psplit:
+        data["polygon_split_summary"] = {k: v for k, v in psplit.items() if v is not None}
+    save_run_yaml(rd, data)
+
+
+def _run_holdout_eval_for_prediction(lay: Layout, rd: Path, aoi: str, out_dir: Path,
+                                     cfg: dict, profile: str):
+    """Executa avaliacao holdout real (ambas as cabecas) e atualiza predictions[] + metrics_holdout."""
+    from eval_leucaena import (  # noqa: PLC0415
+        eval_pred_vs_masks,
+        extract_holdout_summary,
+        masks_dir_for_dataset,
+    )
+    data = load_run_yaml(rd)
+    preds = data.setdefault("predictions", [])
+    out_str = str(out_dir).replace("\\", "/")
+
+    # Reutiliza item existente para a mesma AOI em vez de duplicar
+    item = None
+    for existing in preds:
+        if isinstance(existing, dict) and existing.get("aoi") == aoi:
+            item = existing
+            break
+    if item is None:
+        item = {"aoi": aoi, "profile": profile, "at": _now(), "out": out_str}
+        preds.append(item)
+    else:
+        item["profile"] = profile
+        item["at"] = _now()
+        item["out"] = out_str
+
+    masks = masks_dir_for_dataset(lay.root, data.get("dataset_id") or "")
+    rc_cls = int(cfg.get("report_class", 1) or 1)
+    if masks and Path(out_dir).is_dir():
+        m = eval_pred_vs_masks(Path(out_dir), masks, rc_cls, write_artifacts=True)
+        if m:
+            item["metrics"] = m
+            data.pop("metrics_train", None)
+            if aoi == data.get("aoi_train"):
+                data["metrics_holdout"] = extract_holdout_summary(m)
+            seg_msg = (
+                f"SEG_HOLDOUT[F1={m['seg_holdout_f1']:.4f} IoU={m['seg_holdout_iou']:.4f} "
+                f"P={m['seg_holdout_precision']:.4f} R={m['seg_holdout_recall']:.4f}]"
+                if "seg_holdout_f1" in m else "SEG_HOLDOUT[n/a]"
+            )
+            reg_msg = (
+                f"REG_POST_HOLDOUT[F1={m['reg_post_holdout_f1']:.4f} IoU={m['reg_post_holdout_iou']:.4f} "
+                f"P={m['reg_post_holdout_precision']:.4f} R={m['reg_post_holdout_recall']:.4f}]"
+                if "reg_post_holdout_f1" in m else "REG_POST_HOLDOUT[aguardando_post]"
+            )
+            print(f"[eval-holdout] cls{rc_cls} | {seg_msg} | {reg_msg}")
+    save_run_yaml(rd, data)
+
+
 # --------------------------------------------------------------------------- phases
 def phase_lidar(aoi: str, engine: str = "python", force: bool = False, dry=False) -> int:
-    """Roda run_lidar.ps1 (default Engine=python). Skip se rasters ja existem (sem -Force)."""
     ps1 = REPO / "run_lidar.ps1"
     if not ps1.is_file():
         sys.exit(f"[ABORT] nao encontrado: {ps1}")
@@ -341,7 +435,6 @@ def phase_lidar(aoi: str, engine: str = "python", force: bool = False, dry=False
 
 
 def _resolve_raster(out: Path, stem: str) -> Path | None:
-    """Prefere .tif (mask crop); senao .vrt."""
     for ext in (".tif", ".vrt"):
         p = out / f"{stem}{ext}"
         if p.is_file():
@@ -374,7 +467,6 @@ def phase_resolve(lay: Layout, cfg: dict, aoi: str, runtime: str, dry=False) -> 
         args += ["--require-lidar"]
     if cfg.get("_force_resolve"):
         args += ["--force"]
-    # resolve no host; se saidas ja existem, aoi_resolve faz skip (sem --force)
     rc = host_run(resolver, args, dry=dry)
     if rc != 0 and not dry:
         sys.exit(f"[ABORT] resolve falhou (rc={rc}).")
@@ -393,7 +485,6 @@ def phase_resolve(lay: Layout, cfg: dict, aoi: str, runtime: str, dry=False) -> 
                         f"[ABORT] aoi_rgbnir invalido: {info.get('rgbnir')}. "
                         "Coloque o tile do AOI em tiles/optical/rgbnir/ e rode de novo."
                     )
-                # paths do resolve.json (apos mask apontam p/ .tif)
                 for key, var in (("rgbnir_vrt", "rgb"), ("lidar_vrt", "lid")):
                     raw = info.get(key)
                     if raw:
@@ -407,7 +498,6 @@ def phase_resolve(lay: Layout, cfg: dict, aoi: str, runtime: str, dry=False) -> 
                 print(f"[warn] nao li resolve.json: {exc}")
         if mask_p is not None:
             print(f"[resolve] mask ativa -> dataset_id={did}")
-        needs_lidar = bool(cfg.get("latefusion", False)) or int(cfg.get("lidar_channels", 0) or 0) > 0
         lidar_ok = lid_vrt is not None and lid_vrt.is_file()
         if needs_lidar and not lidar_ok:
             missing = (info.get("lidar") or {}).get("missing") or info.get("tiles")
@@ -415,15 +505,13 @@ def phase_resolve(lay: Layout, cfg: dict, aoi: str, runtime: str, dry=False) -> 
             sys.exit(
                 f"[ABORT] latefusion precisa de LiDAR, mas aoi_lidar falhou "
                 f"(missing={missing}).\n"
-                f"        Esperado: {rasters}/<tile>.tif  [CHM, INTENSITY]\n"
-                f"        Gere com: .\\run_lidar.cmd -aoi {aoi} -Engine python -Force\n"
-                f"        Depois rode de novo: .\\run.cmd all ..."
+                f"        Esperado: {rasters}/<tile>.tif  [CHM, INTENSITY]"
             )
     return {
         "dataset_id": did,
         "resolve_dir": out,
-        "rgbnir_vrt": rgb_vrt,
-        "lidar_vrt": lid_vrt,
+        "rgbnir_vrt": rgb_vrt or (out / "aoi_rgbnir.tif"),
+        "lidar_vrt": lid_vrt or (out / "aoi_lidar.tif"),
         "annotations_clip": out / "aoi_annotations.gpkg",
         "masks": lay.datasets / did / "masks",
         "masked": mask_p is not None,
@@ -437,6 +525,7 @@ def _p(lay, runtime, host_path):
 def phase_labels(lay, cfg, aoi, res, runtime, dry=False):
     lab = cfg.get("labels", {}) if isinstance(cfg.get("labels"), dict) else {}
     res["masks"].mkdir(parents=True, exist_ok=True)
+    seed_val = lab.get("seed", cfg.get("seed", 42))
     args = [
         "--img_path", _p(lay, runtime, res["rgbnir_vrt"]),
         "--shp_path", _p(lay, runtime, res["annotations_clip"]),
@@ -444,38 +533,71 @@ def phase_labels(lay, cfg, aoi, res, runtime, dry=False):
         "--classes_dist_map"] + [str(c) for c in lab.get("classes_dist_map", [1])] + [
         "--dist_map_as_cluster", str(lab.get("dist_map_as_cluster", True)),
         "--cluster_edge_m", str(lab.get("cluster_edge_m", 10.0)),
+        "--reg_outer_anchor_m", str(lab.get("reg_outer_anchor_m", 1.0)),
         "--gaussian_sigma", str(lab.get("gaussian_sigma", 2)),
         "--chm_min_m", str(lab.get("chm_min_m", 4.0)),
         "--chm_filter_class", str(lab.get("chm_filter_class", 1)),
         "--train_ratio", str(lab.get("train_ratio", 0.8)),
+        "--split_mode", str(lab.get("split_mode", "spatial_block")),
+        "--spatial_block_m", str(lab.get("spatial_block_m", 512.0)),
+        "--merge_touching_m", str(lab.get("merge_touching_m", 1.0)),
+        "--seed", str(int(seed_val)),
         "--num_classes", str(int(cfg.get("num_classes", 6))),
     ]
-    if res.get("lidar_vrt") and Path(res["lidar_vrt"]).is_file():
+    if res.get("lidar_vrt") and (dry or Path(res["lidar_vrt"]).is_file()):
         args += ["--chm_path", _p(lay, runtime, res["lidar_vrt"])]
-    elif cfg.get("latefusion"):
+    elif cfg.get("latefusion") and not dry:
         sys.exit(
             f"[ABORT] labels com latefusion precisa de aoi_lidar.vrt. "
             f"Rode: .\\run_lidar.cmd -aoi {aoi} -Engine python -Force"
         )
     script_rel = "scripts/manet-latefusion-multitask/01_build_labels.py"
     if runtime == "docker":
-        return docker_run(lay, cfg.get("_profile", "home"), script_rel, args, dry=dry)
+        return docker_run(lay, cfg.get("_profile", "lab"), script_rel, args, dry=dry)
     return host_run(MANET_DIR / "01_build_labels.py", args, dry=dry)
 
 
+def _filter_overridden_extra_args(extra_list: list, explicit_flags: set[str]) -> list[str]:
+    """Evita que flags antigas em train_extra_args sobrescrevam campos de 1a classe do YAML."""
+    cleaned = []
+    i = 0
+    while i < len(extra_list):
+        tok = str(extra_list[i])
+        if tok.startswith("--") and tok in explicit_flags:
+            # Pula a flag e seu valor associado (se o proximo token nao for outra flag)
+            if i + 1 < len(extra_list) and not str(extra_list[i + 1]).startswith("--"):
+                i += 2
+            else:
+                i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned
+
+
 def phase_train(lay, cfg, aoi, res, run, runtime, dry=False):
-    prof = cfg.get("_profile", "home")
+    prof = cfg.get("_profile", "lab")
     pconf = (cfg.get("profiles", {}) or {}).get(prof, {}) or {}
+    shm_size = str(pconf.get("shm", "16gb" if prof == "lab" else "8gb"))
     rd = run_dir(lay, cfg["_experiment"], run)
     model_dir = rd / "models"
-    model_dir.mkdir(parents=True, exist_ok=True)
+    if not dry:
+        model_dir.mkdir(parents=True, exist_ok=True)
     masks = res["masks"]
     task = cfg.get("task", "multitask")
+    lab = cfg.get("labels", {}) if isinstance(cfg.get("labels"), dict) else {}
+
+    phys_batch = int(cfg.get("batch_size", pconf.get("batch", 4)) or 4)
+    grad_accum = int(cfg.get("grad_accum_steps", 1) or 1)
+    eff_batch = int(cfg.get("effective_batch_size", 0) or 0)
+    reg_mask_p = masks / "ITCs_reg_mask_train.tif"
+
     args = [
         "--on_the_fly", "True",
         "--image_path", _p(lay, runtime, res["rgbnir_vrt"]),
         "--ref_path", _p(lay, runtime, masks / "ITCs_labels_train.tif"),
         "--depth_path", _p(lay, runtime, masks / "ITCs_distance_train.tif"),
+        "--reg_mask_path", _p(lay, runtime, reg_mask_p),
         "--chm_path", _p(lay, runtime, res["lidar_vrt"]),
         "--model_dir", _p(lay, runtime, model_dir),
         "--arch", str(cfg.get("network", "manet")),
@@ -487,46 +609,62 @@ def phase_train(lay, cfg, aoi, res, run, runtime, dry=False):
         "--task_classification", str(task == "classification"),
         "--task_regression", str(task == "regression"),
         "--num_classes", str(cfg.get("num_classes", 6)),
-        # Classe reportada por época (IoU/F1); default = chm_filter_class / 1 (leucaena)
-        "--report_class", str(
-            cfg.get("report_class",
-                    (cfg.get("labels") or {}).get("chm_filter_class", 1))
-        ),
+        "--report_class", str(cfg.get("report_class", lab.get("chm_filter_class", 1))),
         "--rgb_norm_method", str(cfg.get("rgb_norm_method", "minmax")),
         "--lidar_norm", str(cfg.get("lidar_norm", "minmax")),
         "--class_weights", str(cfg.get("class_weights", "inverse")),
+        "--label_smoothing", str(cfg.get("label_smoothing", 0.1)),
         "--reg_loss", str(cfg.get("reg_loss", "l1")),
+        "--reg_mask_source", str(cfg.get("reg_mask_source", "symmetric_band")),
+        "--cluster_edge_m", str(lab.get("cluster_edge_m", 10.0)),
+        "--reg_outer_anchor_m", str(lab.get("reg_outer_anchor_m", 1.0)),
         "--rgb_resolution", str(cfg.get("rgb_resolution", 0.25)),
         "--chm_resolution", str(cfg.get("chm_resolution", 0.25)),
-        "--patch_size", str(cfg.get("patch_size", 512)),
-        "--epochs", str(cfg.get("epochs", 60)),
-        # SGD usa --base_lr (peak do warmup+cosine). yaml `lr` (e opcional
-        # `base_lr`) alimenta os dois; só --lr era ignorado e caía no default 0.01.
+        "--patch_size", str(cfg.get("patch_size", 256)),
+        "--epochs", str(cfg.get("epochs", 30)),
         "--lr", str(cfg.get("base_lr", cfg.get("lr", 1e-4))),
         "--base_lr", str(cfg.get("base_lr", cfg.get("lr", 1e-4))),
-        "--batch_size", str(pconf.get("batch", 2)),
-        "--num_workers", str(pconf.get("workers", 2)),
+        "--momentum", str(cfg.get("momentum", 0.9)),
+        "--weight_decay", str(cfg.get("weight_decay", 1e-4)),
+        "--warmup_epochs", str(cfg.get("warmup_epochs", 5)),
+        "--grad_clip", str(cfg.get("grad_clip", 5.0)),
+        "--batch_size", str(phys_batch),
+        "--grad_accum_steps", str(grad_accum),
+        "--effective_batch_size", str(eff_batch),
+        "--seed", str(cfg.get("seed", 42)),
+        "--cudnn_benchmark", str(cfg.get("cudnn_benchmark", False)),
+        "--num_workers", str(pconf.get("workers", 4)),
         "--prefetch_factor", str(pconf.get("prefetch", 2)),
         "--resume", "True",
         "--amp",
     ]
     if cfg.get("pretrained", True):
         args += ["--pretrained"]
-    # init_from (finetune): injeta pesos de outro run
     if cfg.get("_init_from"):
         init_host = Path(cfg["_init_from"])
         if not init_host.is_absolute():
-            # aceita relativo a PHD_RUN_ROOT ou a experiments/
             cand = [lay.root / init_host, lay.experiments / init_host]
             init_host = next((c for c in cand if c.is_file()), lay.root / init_host)
         args += ["--init_from", _p(lay, runtime, init_host)]
+
+    explicit_override_flags = set()
+    for k_yaml, f_cli in (
+        ("reg_mask_source", "--reg_mask_source"),
+        ("cudnn_benchmark", "--cudnn_benchmark"),
+        ("label_smoothing", "--label_smoothing"),
+        ("seed", "--seed"),
+    ):
+        if k_yaml in cfg:
+            explicit_override_flags.add(f_cli)
+
     extra = cfg.get("train_extra_args") or []
     if not isinstance(extra, (list, tuple)):
         sys.exit(f"[ABORT] train_extra_args deve ser lista no experiment.yaml, veio: {type(extra).__name__}")
-    args += [str(a) for a in extra]
+    args += _filter_overridden_extra_args(list(extra), explicit_override_flags)
+
     script_rel = "scripts/manet-latefusion-multitask/02_train.py"
     if runtime == "docker":
-        return docker_run(lay, prof, script_rel, args, dry=dry)
+        return docker_run(lay, prof, script_rel, args, shm_size=shm_size, dry=dry)
     return host_run(MANET_DIR / "02_train.py", args, dry=dry)
 
 
@@ -545,10 +683,10 @@ def phase_predict(lay, cfg, aoi, res, run, runtime, dry=False):
         sys.exit(f"[ABORT] checkpoint nao encontrado em {rd/'models'}. Treine antes (phase train).")
     ckpt = ckpt or (rd / "models" / "weights" / "best_model.pth")
     out = rd / "predictions" / aoi
-    out.mkdir(parents=True, exist_ok=True)
+    if not dry:
+        out.mkdir(parents=True, exist_ok=True)
     pr = cfg.get("predict", {}) if isinstance(cfg.get("predict"), dict) else {}
     overlaps = pr.get("overlaps", [0.3, 0.5, 0.7])
-    # default 4: AOIs grandes (piracicaba) com batch 8+ derrubam o container (EOF/OOM)
     args = [
         "--image_path", _p(lay, runtime, res["rgbnir_vrt"]),
         "--chm_path", _p(lay, runtime, res["lidar_vrt"]),
@@ -560,7 +698,7 @@ def phase_predict(lay, cfg, aoi, res, run, runtime, dry=False):
         "--overlaps"] + [str(o) for o in overlaps]
     script_rel = "scripts/manet-latefusion-multitask/03_predict.py"
     if runtime == "docker":
-        rc = docker_run(lay, cfg.get("_profile", "home"), script_rel, args, dry=dry)
+        rc = docker_run(lay, cfg.get("_profile", "lab"), script_rel, args, dry=dry)
     else:
         rc = host_run(MANET_DIR / "03_predict.py", args, dry=dry)
     return rc, out
@@ -578,11 +716,15 @@ def phase_post(lay, cfg, aoi, run, runtime, dry=False):
         "--min_size", str(po.get("min_size", 500)),
         "--connectivity", str(po.get("connectivity", 2)),
         "--save_filtered", str(po.get("save_filtered", True)),
+        "--vectorize", str(po.get("vectorize", True)),
+        "--save_geojson", str(po.get("save_geojson", False)),
     ]
     script_rel = "scripts/manet-latefusion-multitask/04_postprocess.py"
     if runtime == "docker":
-        return docker_run(lay, cfg.get("_profile", "home"), script_rel, args, dry=dry)
-    return host_run(MANET_DIR / "04_postprocess.py", args, dry=dry)
+        rc = docker_run(lay, cfg.get("_profile", "lab"), script_rel, args, dry=dry)
+    else:
+        rc = host_run(MANET_DIR / "04_postprocess.py", args, dry=dry)
+    return rc, out
 
 
 # --------------------------------------------------------------------------- CLI
@@ -592,26 +734,19 @@ def main():
     ap.add_argument("phase", choices=["lidar", "resolve", "labels", "train", "predict",
                                       "post", "eval", "report", "all"])
     ap.add_argument("-aoi", dest="aoi", help="nome do AOI (=> aois/<aoi>.gpkg)")
-    ap.add_argument("-experiment", dest="experiment", help="<rede>/<nome>")
+    ap.add_argument("-experiment", dest="experiment", help="<rede>/<nome> ou <batch>/<rede>/<nome>")
     ap.add_argument("-run", dest="run", help="run-00N (train cria; predict reusa)")
     ap.add_argument("-profile", dest="profile", default=None, help="home|lab (sobrepoe .env)")
     ap.add_argument("-runtime", dest="runtime", choices=["docker", "host"], default="docker")
     ap.add_argument("-root", dest="root", default=None, help="sobrepoe PHD_RUN_ROOT")
     ap.add_argument("-lidar-engine", dest="lidar_engine", choices=["python", "r", "geotrees"],
                     default="python", help="engine do passo lidar (default: python)")
-    ap.add_argument("--force-lidar", dest="force_lidar", action="store_true",
-                    help="reprocessa LiDAR mesmo se rasters ja existirem")
-    ap.add_argument("--skip-lidar", dest="skip_lidar", action="store_true",
-                    help="no 'all', nao roda o passo lidar (assume rasters prontos)")
-    ap.add_argument("--force-resolve", dest="force_resolve", action="store_true",
-                    help="Refaz crop/VRT do resolve mesmo se ja existir")
-    ap.add_argument("-mask", dest="use_mask", action="store_true",
-                    help="Recorta aois/<aoi>-mask.gpkg (dataset ...__mask). "
-                         "Sem esta flag, nao usa mask mesmo se o arquivo existir.")
-    ap.add_argument("-mask-gpkg", dest="mask_gpkg", default=None,
-                    help="Path da mask (implica -mask). Relativo a aois/ ou absoluto.")
-    ap.add_argument("--init-from", dest="init_from", default=None,
-                    help="caminho de pesos p/ finetune (grava parent/init_from no run.yaml)")
+    ap.add_argument("--force-lidar", dest="force_lidar", action="store_true")
+    ap.add_argument("--skip-lidar", dest="skip_lidar", action="store_true")
+    ap.add_argument("--force-resolve", dest="force_resolve", action="store_true")
+    ap.add_argument("-mask", dest="use_mask", action="store_true")
+    ap.add_argument("-mask-gpkg", dest="mask_gpkg", default=None)
+    ap.add_argument("--init-from", dest="init_from", default=None)
     ap.add_argument("--parent-run", dest="parent_run", default=None)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
@@ -622,13 +757,15 @@ def main():
         sys.exit("[ABORT] defina PHD_RUN_ROOT no .env (ou use -root).")
     lay = Layout(Path(root))
     lay.ensure()
-    profile = (a.profile or env.get("TRAIN_PROFILE", "home")).lower()
+    profile = (a.profile or env.get("TRAIN_PROFILE", "lab")).lower()
 
-    # report / eval nao precisam de experimento/aoi
     if a.phase == "report":
         rep = REPO / "reports" / "build-registry-report.py"
         return sys.exit(host_run(rep, ["--root", str(lay.root)], dry=a.dry_run))
     if a.phase == "eval":
+        if a.dry_run:
+            print("[dry-run] eval_leucaena.backfill_root")
+            return
         from eval_leucaena import backfill_root  # noqa: PLC0415
         n = backfill_root(lay.root)
         print(f"\n[OK] fases concluidas: eval ({n} run.yaml)")
@@ -657,8 +794,6 @@ def main():
     if not a.aoi:
         sys.exit("[ABORT] -aoi <nome> e obrigatorio.")
 
-    # Fail-fast ANTES de lidar/labels: DN do GPKG global vs num_classes.
-    # Evita 10+ min de Docker/CHM para descobrir DN 9 com num_classes=6.
     if a.phase in ("labels", "train", "all") and not a.dry_run:
         _preflight_annotation_dns(lay, cfg)
 
@@ -677,102 +812,84 @@ def main():
 
     res = phase_resolve(lay, cfg, a.aoi, a.runtime, dry=a.dry_run)
 
-    # run.yaml base (apenas quando ha run e fases de treino/predicao)
     run = a.run
     if run and any(p in phases for p in ("labels", "train", "predict", "post")):
         rd = run_dir(lay, a.experiment, run)
         snap = snapshot_experiment(lay, a.experiment, rd, dry=a.dry_run)
-        data = load_run_yaml(rd)
-        data.update({
-            "run": run, "experiment": a.experiment, "network": cfg.get("network"),
-            "profile": profile, "aoi_train": a.aoi, "dataset_id": res["dataset_id"],
-            "experiment_snapshot": str(snap).replace("\\", "/"),
-        })
-        # congela config na 1a vez (nao sobrescreve se ja havia run.yaml)
-        if "config" not in data:
-            data["config"] = config_summary(cfg)
-        if a.parent_run:
-            data["parent_run"] = a.parent_run
-        if a.init_from:
-            data["init_from"] = a.init_from
-        data.setdefault("timestamps", {}).setdefault("run_started", _now())
         if not a.dry_run:
+            data = load_run_yaml(rd)
+            data.update({
+                "run": run, "experiment": a.experiment, "network": cfg.get("network"),
+                "profile": profile, "aoi_train": a.aoi, "dataset_id": res["dataset_id"],
+                "experiment_snapshot": str(snap).replace("\\", "/"),
+            })
+            if "config" not in data:
+                data["config"] = config_summary(cfg, profile=profile)
+            if a.parent_run:
+                data["parent_run"] = a.parent_run
+            if a.init_from:
+                data["init_from"] = a.init_from
+            data.setdefault("timestamps", {}).setdefault("run_started", _now())
             save_run_yaml(rd, data)
 
     for ph in phases:
         if ph == "lidar":
-            continue  # ja executado antes do resolve
+            continue
         if ph == "resolve":
             print(f"[resolve] dataset_id={res['dataset_id']} -> {res['resolve_dir']}")
         elif ph == "labels":
-            if run:
+            if run and not a.dry_run:
                 stamp(run_dir(lay, a.experiment, run), "build_labels", "started")
             rc = phase_labels(lay, cfg, a.aoi, res, a.runtime, dry=a.dry_run)
             if rc not in (0, None) and not a.dry_run:
                 sys.exit(f"[ABORT] labels rc={rc}")
-            if run:
+            if run and not a.dry_run:
                 stamp(run_dir(lay, a.experiment, run), "build_labels", "finished")
         elif ph == "train":
             if not run:
                 sys.exit("[ABORT] train exige -run run-00N.")
-            stamp(run_dir(lay, a.experiment, run), "train", "started")
+            rd = run_dir(lay, a.experiment, run)
+            if not a.dry_run:
+                stamp(rd, "train", "started")
             rc = phase_train(lay, cfg, a.aoi, res, run, a.runtime, dry=a.dry_run)
             if rc not in (0, None) and not a.dry_run:
                 sys.exit(f"[ABORT] train rc={rc}")
-            stamp(run_dir(lay, a.experiment, run), "train", "finished",
-                  {"status": "trained"})
+            if not a.dry_run:
+                stamp(rd, "train", "finished", {"status": "trained"})
+                _sync_train_config_json_into_run_yaml(rd)
         elif ph == "predict":
             if not run:
-                sys.exit("[ABORT] predict exige -run run-00N (reusa pesos desse run).")
-            stamp(run_dir(lay, a.experiment, run), "predict", "started")
+                sys.exit("[ABORT] predict exige -run run-00N.")
+            rd = run_dir(lay, a.experiment, run)
+            if not a.dry_run:
+                stamp(rd, "predict", "started")
             rc, out = phase_predict(lay, cfg, a.aoi, res, run, a.runtime, dry=a.dry_run)
             if rc not in (0, None) and not a.dry_run:
                 sys.exit(f"[ABORT] predict rc={rc}")
-            # anexa item em predictions: + metricas leucaena (cls foco vs masks)
-            rd = run_dir(lay, a.experiment, run)
-            data = load_run_yaml(rd)
-            preds = data.setdefault("predictions", [])
-            item = {"aoi": a.aoi, "profile": profile, "at": _now(),
-                    "out": str(out).replace("\\", "/")}
             if not a.dry_run:
                 try:
-                    from eval_leucaena import eval_pred_vs_masks, masks_dir_for_dataset  # noqa: PLC0415
-                    masks = masks_dir_for_dataset(lay.root, data.get("dataset_id") or "")
-                    pred_tif = Path(out) / "pred_class.tif"
-                    rc_cls = int(cfg.get("report_class", 1) or 1)
-                    if masks and pred_tif.is_file():
-                        m = eval_pred_vs_masks(pred_tif, masks, rc_cls)
-                        if m:
-                            item["metrics"] = m
-                            if a.aoi == data.get("aoi_train"):
-                                data["metrics_train"] = {
-                                    "leucaena_f1": m["labeled_f1"],
-                                    "iou": m["labeled_iou"],
-                                    "precision": m["labeled_precision"],
-                                    "recall": m["labeled_recall"],
-                                    "scene_pct_class": m["scene_pct_class"],
-                                    "report_class": m["report_class"],
-                                }
-                            print(
-                                f"[eval] cls{rc_cls} F1={m['labeled_f1']:.4f} "
-                                f"IoU={m['labeled_iou']:.4f} "
-                                f"P={m['labeled_precision']:.4f} "
-                                f"R={m['labeled_recall']:.4f} "
-                                f"cena={m['scene_pct_class']:.2f}%"
-                            )
+                    _run_holdout_eval_for_prediction(lay, rd, a.aoi, Path(out), cfg, profile)
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[warn] eval leucaena falhou: {exc}")
-            preds.append(item)
-            save_run_yaml(rd, data)
-            stamp(rd, "predict", "finished")
+                    print(f"[warn] eval holdout pos-predict falhou: {exc}")
+                stamp(rd, "predict", "finished")
         elif ph == "post":
             if not run:
                 sys.exit("[ABORT] post exige -run run-00N.")
-            stamp(run_dir(lay, a.experiment, run), "postprocess", "started")
-            rc = phase_post(lay, cfg, a.aoi, run, a.runtime, dry=a.dry_run)
+            rd = run_dir(lay, a.experiment, run)
+            if not a.dry_run:
+                stamp(rd, "postprocess", "started")
+            rc, out = phase_post(lay, cfg, a.aoi, run, a.runtime, dry=a.dry_run)
             if rc not in (0, None) and not a.dry_run:
                 sys.exit(f"[ABORT] post rc={rc}")
-            stamp(run_dir(lay, a.experiment, run), "postprocess", "finished")
+            if not a.dry_run:
+                stamp(rd, "postprocess", "finished")
+                # Avaliacao final completa das DUAS cabecas (seg + reg pos-processada/vetorizada)
+                try:
+                    stamp(rd, "eval", "started")
+                    _run_holdout_eval_for_prediction(lay, rd, a.aoi, Path(out), cfg, profile)
+                    stamp(rd, "eval", "finished")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[warn] eval holdout pos-postprocess falhou: {exc}")
 
     print("\n[OK] fases concluidas:", ", ".join(phases))
 

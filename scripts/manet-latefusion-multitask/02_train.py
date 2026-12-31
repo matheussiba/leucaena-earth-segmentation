@@ -530,24 +530,29 @@ class MangroveDataset(Dataset):
 
         return img_t, dist_t, label_t
 
-    # ── simple spatial augmentations (keep img/dist/label/lidar in sync) ──
-    def _augment(self, img, dist, label, lidar=None):
+    # ── simple spatial augmentations (keep img/dist/label/lidar/reg_mask in sync) ──
+    def _augment(self, img, dist, label, lidar=None, reg_mask=None):
         if random.random() > 0.5:                     # horizontal flip
             img   = img[:, :, ::-1].copy()
             dist  = dist[:, :, ::-1].copy()
             label = label[:, ::-1].copy()
             if lidar is not None: lidar = lidar[:, :, ::-1].copy()
+            if reg_mask is not None: reg_mask = reg_mask[:, ::-1].copy()
         if random.random() > 0.5:                     # vertical flip
             img   = img[:, ::-1, :].copy()
             dist  = dist[:, ::-1, :].copy()
             label = label[::-1, :].copy()
             if lidar is not None: lidar = lidar[:, ::-1, :].copy()
+            if reg_mask is not None: reg_mask = reg_mask[::-1, :].copy()
         k = random.randint(0, 3)                      # 90° rotation
         if k > 0:
             img   = np.rot90(img,   k, axes=(1, 2)).copy()
             dist  = np.rot90(dist,  k, axes=(1, 2)).copy()
             label = np.rot90(label, k, axes=(0, 1)).copy()
             if lidar is not None: lidar = np.rot90(lidar, k, axes=(1, 2)).copy()
+            if reg_mask is not None: reg_mask = np.rot90(reg_mask, k, axes=(0, 1)).copy()
+        if reg_mask is not None:
+            return img, dist, label, lidar, reg_mask
         return img, dist, label, lidar
 
 
@@ -591,70 +596,66 @@ def _same_grid(a, b, tol=0.01):
     return np.allclose(tuple(a.bounds), tuple(b.bounds), rtol=0, atol=tol * px)
 
 
-def _load_on_image_grid(image_path, ref_path, depth_path):
-    """Carrega imagem, ref e depth num grid ÚNICO: o grid nativo da imagem.
-
-    A saída da rede fica na resolução de --image_path (ex.: PAN 2 m). Se ref e
-    depth já estão nesse grid, só lê os três. Senão (outro recorte, resolução
-    ou CRS), a imagem é RECORTADA à área coberta pelo ref — sem reamostrar a
-    imagem — e ref/depth são reprojetados para esse recorte por vizinho mais
-    próximo (rótulos não podem ser interpolados; o depth usa o mesmo método p/
-    continuar pixel a pixel coerente com o ref). Pixels do recorte fora da
-    cobertura do ref recebem rótulo -1 (nodata → ignorado na loss e no sorteio
-    de centros).
-
-    Retorna (image (C,H,W) float32, ref (H,W), depth (H,W), transform, crs),
-    com transform/crs do recorte da imagem (p/ localizar o CHM).
-    """
+def _load_on_image_grid(image_path, ref_path, depth_path, reg_mask_path=None):
+    """Carrega imagem, ref, depth (e opcionalmente reg_mask) no grid nativo da imagem."""
     import rasterio as rio
     from rasterio.warp import reproject, transform_bounds, Resampling
     from rasterio.windows import Window
 
+    has_rm = bool(reg_mask_path and os.path.isfile(reg_mask_path))
+
     with rio.open(image_path) as si, rio.open(ref_path) as sr, \
          rio.open(depth_path) as sd:
-        if _same_grid(si, sr) and _same_grid(si, sd):
-            return (_read_raster_full(image_path), _read_raster_full(ref_path)[0],
-                    _read_raster_full(depth_path)[0], si.transform, si.crs)
+        srm = rio.open(reg_mask_path) if has_rm else None
+        try:
+            same_rm = (_same_grid(si, srm) if srm is not None else True)
+            if _same_grid(si, sr) and _same_grid(si, sd) and same_rm:
+                rm_arr = (_read_raster_full(reg_mask_path)[0].astype(np.uint8)
+                          if has_rm else None)
+                return (_read_raster_full(image_path), _read_raster_full(ref_path)[0],
+                        _read_raster_full(depth_path)[0], rm_arr, si.transform, si.crs)
 
-        # área comum imagem ∩ ref, no CRS da imagem
-        rb = (transform_bounds(sr.crs, si.crs, *sr.bounds)
-              if sr.crs != si.crs else tuple(sr.bounds))
-        ib = si.bounds
-        left, bottom = max(ib.left, rb[0]), max(ib.bottom, rb[1])
-        right, top   = min(ib.right, rb[2]), min(ib.top, rb[3])
-        if right <= left or top <= bottom:
-            raise ValueError("--image_path e --ref_path não se sobrepõem.")
-        # janela inteira da imagem com os px cujo CENTRO cai na área comum
-        inv = ~si.transform
-        cs, rs = zip(*[inv * (x, y) for x in (left, right) for y in (bottom, top)])
-        r0 = max(0, int(np.ceil(min(rs) - 0.5)))
-        c0 = max(0, int(np.ceil(min(cs) - 0.5)))
-        r1 = min(si.height, int(np.floor(max(rs) - 0.5)) + 1)
-        c1 = min(si.width,  int(np.floor(max(cs) - 0.5)) + 1)
-        win = Window(c0, r0, c1 - c0, r1 - r0)
-        tf, crs = si.window_transform(win), si.crs
-        image = si.read(window=win).astype(np.float32)      # (C, H, W)
-        H, W = image.shape[1:]
-        print(f"[on-the-fly] ref/depth fora do grid da imagem → imagem recortada "
-              f"à área do ref (linhas {r0}:{r1}, colunas {c0}:{c1} → {H}x{W} px, "
-              f"resolução nativa {abs(tf.a):.4g} x {abs(tf.e):.4g}); ref/depth "
-              f"reamostrados p/ esse grid (vizinho mais próximo)...")
+            rb = (transform_bounds(sr.crs, si.crs, *sr.bounds)
+                  if sr.crs != si.crs else tuple(sr.bounds))
+            ib = si.bounds
+            left, bottom = max(ib.left, rb[0]), max(ib.bottom, rb[1])
+            right, top   = min(ib.right, rb[2]), min(ib.top, rb[3])
+            if right <= left or top <= bottom:
+                raise ValueError("--image_path e --ref_path não se sobrepõem.")
+            inv = ~si.transform
+            cs, rs = zip(*[inv * (x, y) for x in (left, right) for y in (bottom, top)])
+            r0 = max(0, int(np.ceil(min(rs) - 0.5)))
+            c0 = max(0, int(np.ceil(min(cs) - 0.5)))
+            r1 = min(si.height, int(np.floor(max(rs) - 0.5)) + 1)
+            c1 = min(si.width,  int(np.floor(max(cs) - 0.5)) + 1)
+            win = Window(c0, r0, c1 - c0, r1 - r0)
+            tf, crs = si.window_transform(win), si.crs
+            image = si.read(window=win).astype(np.float32)      # (C, H, W)
+            H, W = image.shape[1:]
+            print(f"[on-the-fly] ref/depth fora do grid da imagem → imagem recortada "
+                  f"à área do ref (linhas {r0}:{r1}, colunas {c0}:{c1} → {H}x{W} px, "
+                  f"resolução nativa {abs(tf.a):.4g} x {abs(tf.e):.4g}); ref/depth "
+                  f"reamostrados p/ esse grid (vizinho mais próximo)...")
 
-        def _warp(src, arr, dtype):
-            dst = np.zeros((H, W), dtype=dtype)             # fora da cobertura → 0
-            reproject(arr, dst, src_transform=src.transform, src_crs=src.crs,
-                      dst_transform=tf, dst_crs=crs,
-                      resampling=Resampling.nearest, num_threads=4)
-            return dst
+            def _warp(src, arr, dtype):
+                dst = np.zeros((H, W), dtype=dtype)
+                reproject(arr, dst, src_transform=src.transform, src_crs=src.crs,
+                          dst_transform=tf, dst_crs=crs,
+                          resampling=Resampling.nearest, num_threads=4)
+                return dst
 
-        # +1 antes de reprojetar: 0 no destino = fora da cobertura do ref → -1
-        ref   = _warp(sr, sr.read(1).astype(np.int16) + 1, np.int16) - 1
-        depth = _warp(sd, sd.read(1).astype(np.float32), np.float32)
+            ref   = _warp(sr, sr.read(1).astype(np.int16) + 1, np.int16) - 1
+            depth = _warp(sd, sd.read(1).astype(np.float32), np.float32)
+            rm_arr = (_warp(srm, srm.read(1).astype(np.uint8), np.uint8)
+                      if srm is not None else None)
+        finally:
+            if srm is not None:
+                srm.close()
     n_out = int((ref < 0).sum())
     if n_out:
         print(f"  [ref] {n_out:,} px do recorte fora da cobertura do ref → "
               f"rótulo -1 (ignorado).")
-    return image, ref, depth, tf, crs
+    return image, ref, depth, rm_arr, tf, crs
 
 
 def _rgb_band_minmax(image):
@@ -830,7 +831,9 @@ class OnTheFlyMangroveDataset(Dataset):
                  rgb_min=None, rgb_max=None,
                  val_fraction=0.0, val_block_size=1024, val_samples=None,
                  lidar_norm='minmax', lidar_minmax_scope='band',
-                 lidar_min=None, lidar_max=None):
+                 lidar_min=None, lidar_max=None,
+                 reg_mask_path=None, cluster_edge_m=10.0,
+                 reg_outer_anchor_m=1.0, focal_class=1):
         super().__init__()
         self.psize       = int(patch_size)
         self.latefusion  = bool(latefusion)
@@ -845,11 +848,18 @@ class OnTheFlyMangroveDataset(Dataset):
         self.norm_values = (np.asarray(norm_values, dtype=np.float32)
                             if norm_values is not None else None)
 
+        # Auto-descobre ITCs_reg_mask_train.tif ao lado de depth_path se nao informado
+        if not reg_mask_path and depth_path:
+            cand_rm = os.path.join(os.path.dirname(str(depth_path)), "ITCs_reg_mask_train.tif")
+            if os.path.isfile(cand_rm):
+                reg_mask_path = cand_rm
+
         # ── Carrega rasters grandes (uma vez) ─────────────────
-        # Grid de saída = grid nativo de --image_path; ref/depth em outro grid
-        # (recorte/resolução/CRS) são reamostrados p/ ele.
-        self.image, ref, depth, img_tf, img_crs = _load_on_image_grid(
-            image_path, ref_path, depth_path)               # (C, H, W)
+        self.image, ref, depth, reg_mask_arr, img_tf, img_crs = _load_on_image_grid(
+            image_path, ref_path, depth_path, reg_mask_path=reg_mask_path)
+        self.img_tf = img_tf
+        self.img_crs = img_crs
+        self.reg_mask_path_used = reg_mask_path if (reg_mask_path and os.path.isfile(str(reg_mask_path))) else None
         # Normalização RGB (salva no checkpoint p/ o predict reproduzir):
         #   'none'     → usa os valores como estão (imagem já em 0–1)
         #   'minmax'   → (x - min)/(max - min) por banda, min/max do raster
@@ -873,6 +883,32 @@ class OnTheFlyMangroveDataset(Dataset):
                   f"normalização (senão a loss vira NaN).")
         self.ref   = ref.astype(np.int64)
         self.depth = depth.astype(np.float32)
+        if reg_mask_arr is not None:
+            self.reg_mask = (reg_mask_arr > 0).astype(np.uint8)
+            print(f"[on-the-fly] Máscara simétrica L1 carregada de {self.reg_mask_path_used} "
+                  f"({int(self.reg_mask.sum()):,} px válidos)")
+        else:
+            # Fallback geometrico exato (+-cluster_edge_m/2 + ancora externa + classes negativas)
+            from scipy.ndimage import distance_transform_edt as _edt
+            px_y = abs(float(img_tf.e)) if img_tf is not None else self.rgb_res
+            px_x = abs(float(img_tf.a)) if img_tf is not None else self.rgb_res
+            if img_crs is not None and getattr(img_crs, "is_geographic", False):
+                px_y, px_x = self.rgb_res, self.rgb_res
+            inside_f = (self.ref == int(focal_class))
+            if inside_f.any() and float(cluster_edge_m) > 0:
+                d_out = _edt(~inside_f, sampling=(px_y, px_x))
+                reach = float(cluster_edge_m) / 2.0 + float(reg_outer_anchor_m)
+                outer_band = (~inside_f) & (d_out <= reach)
+                del d_out
+            else:
+                outer_band = np.zeros_like(inside_f, dtype=bool)
+            self.reg_mask = (
+                inside_f | outer_band | (self.ref > 0) | (self.depth > 0.0)
+            ).astype(np.uint8)
+            self.reg_mask[self.ref < 0] = 0
+            print(f"[on-the-fly] Máscara simétrica L1 construída em memória "
+                  f"(±{float(cluster_edge_m)/2:g} m + âncora {float(reg_outer_anchor_m):g} m → "
+                  f"{int(self.reg_mask.sum()):,} px válidos)")
 
         H, W = self.ref.shape
         if self.image.shape[1:] != (H, W):
@@ -1034,12 +1070,16 @@ class OnTheFlyMangroveDataset(Dataset):
         # treino, e nenhum patch cruza a fronteira entre os dois conjuntos.
         p = self.psize
         self.val_coords = None
+        self.is_val_blocks = None
+        self.val_block_size_used = int(val_block_size) if val_block_size else None
         trn_keep = val_keep = None
         if val_fraction and val_fraction > 0:
             B = int(val_block_size)
             if B < p:
                 raise ValueError(f"--val_block_size ({B}) deve ser >= --patch_size ({p}).")
             is_val = _split_blocks(coords, H, W, B, val_fraction, seed=seed)
+            self.is_val_blocks = is_val
+            self.val_block_size_used = B
             trn_keep = lambda rc: _window_in_split(rc, p, B, is_val, False)
             val_keep = lambda rc: _window_in_split(rc, p, B, is_val, True)
             val_fg = coords[val_keep(coords)]
@@ -1180,6 +1220,7 @@ class OnTheFlyMangroveDataset(Dataset):
         img   = self.image[:, r0:r0 + p, c0:c0 + p].copy()   # (C, p, p)
         label = self.ref[r0:r0 + p, c0:c0 + p].copy()        # (p, p)
         dist  = self.depth[r0:r0 + p, c0:c0 + p].copy()[None, ...]  # (1, p, p)
+        rmask = self.reg_mask[r0:r0 + p, c0:c0 + p].copy()   # (p, p) uint8
 
         # (RGB já normalizado + NaN→0 no __init__)
 
@@ -1209,8 +1250,8 @@ class OnTheFlyMangroveDataset(Dataset):
             dist = dist / (dmax + 1e-8)
 
         if self.augment:
-            img, dist, label, lidar = MangroveDataset._augment(
-                self, img, dist, label, lidar)
+            img, dist, label, lidar, rmask = MangroveDataset._augment(
+                self, img, dist, label, lidar, reg_mask=rmask)
 
         # ── Deslocamento de rótulos (legado; _resolve_ignore usa sempre 0) ─
         if self.label_shift != 0:
@@ -1222,16 +1263,19 @@ class OnTheFlyMangroveDataset(Dataset):
         # ── Nodata/valores espúrios (fora de [0, num_classes)) → ignore ─
         if self.num_classes is not None:
             label = label.astype(np.int64)
-            label[(label < 0) | (label >= self.num_classes)] = self.bg_ignore_value
+            invalid_lbl = (label < 0) | (label >= self.num_classes)
+            label[invalid_lbl] = self.bg_ignore_value
+            rmask[invalid_lbl] = 0
 
         img_t   = torch.from_numpy(img).float()
         dist_t  = torch.from_numpy(dist).float()
         label_t = torch.from_numpy(label).long()
+        rmask_t = torch.from_numpy(rmask > 0)
 
         if self.latefusion:
             lidar_t = torch.from_numpy(lidar).float()
-            return [img_t, lidar_t], dist_t, label_t
-        return img_t, dist_t, label_t
+            return [img_t, lidar_t], dist_t, label_t, rmask_t
+        return img_t, dist_t, label_t, rmask_t
 
     def estimate_class_counts(self, num_classes, n_patches=2000, seed=0):
         """Estima a contagem de pixels por classe nos patches que o treino
@@ -2131,12 +2175,12 @@ class MultitaskLoss(nn.Module):
                  learn_weights: bool = True, label_smoothing: float = 0.1,
                  class_weights: torch.Tensor = None, reg_loss_type: str = 'l1',
                  reg_include_bg: bool = False, reg_bg_weight: float = 0.0,
-                 reg_mask_source: str = 'dist'):
+                 reg_mask_source: str = 'symmetric_band'):
         super().__init__()
         self.ignore_index   = ignore_index
         self.reg_include_bg = reg_include_bg
         self.reg_bg_weight  = float(reg_bg_weight)
-        self.reg_mask_source = reg_mask_source   # 'dist' | 'label'
+        self.reg_mask_source = reg_mask_source   # 'symmetric_band' | 'dist' | 'label'
 
         self.reg_loss = MaskedMSELoss(ignore_index=ignore_index,
                                       loss_type=reg_loss_type)
@@ -2159,32 +2203,30 @@ class MultitaskLoss(nn.Module):
         self.learn_weights = learn_weights
 
     def forward(self, reg_pred, seg_logits, reg_target, seg_target,
-                reg_weight_mask=None):
+                reg_weight_mask=None, reg_valid_mask=None):
         """
-        reg_pred   : (B, 1, H, W)
-        seg_logits : (B, C, H, W)
-        reg_target : (B, 1, H, W)   — mapa de distância normalizado [0,1]
-        seg_target : (B, H, W)  int64
-
-        Máscara de validade para a regressão: dist_target > 0
-          → cobre todos os pixeis dentro de qualquer copa, mesmo os que
-            têm label==0 por anotação incompleta de espécie.
-        Máscara para a segmentação: ignore_index no CE/Dice (inalterado)
-          → continua ignorando label==0 na classificação, correto.
+        reg_pred       : (B, 1, H, W)
+        seg_logits     : (B, C, H, W)
+        reg_target     : (B, 1, H, W) — mapa de pertinência suave [0,1]
+        seg_target     : (B, H, W) int64
+        reg_valid_mask : (B, H, W) bool — máscara simétrica (±5 m + interior + negativos)
         """
-        # ── Máscara de validade guiada pelo mapa de distância ─────
-        # dist_target > 0 → pixel está dentro de alguma copa
-        # dist_target == 0 → fundo verdadeiro (fora de qualquer copa)
-        # Mais preciso que (seg_target != ignore_index) porque captura
-        # pixeis de copa com espécie não anotada (label=0 mas dist>0).
         dist_t = reg_target if reg_target.ndim == 3 else reg_target.squeeze(1)
-        # ── Máscara base de validade (dist vs label) ──────────────
-        # 'dist'  → (dist > 0): captura copas com espécie não anotada, mas pode
-        #           incluir SOMBRA se o mapa de distância vazar para áreas escuras.
-        # 'label' → (seg_target != ignore): só dentro do polígono de espécie
-        #           anotado (estilo main_FINAL) — imune a sombra.
-        if getattr(self, 'reg_mask_source', 'dist') == 'label':
-            # != 0 também exclui o fundo quando ele é classe treinada
+        src_mode = getattr(self, 'reg_mask_source', 'symmetric_band')
+        if src_mode == 'symmetric_band':
+            if reg_valid_mask is not None:
+                base_inside = reg_valid_mask.bool()
+            else:
+                # Fallback simetrico caso o dataset nao entregue reg_valid_mask explicita:
+                # inclui toda a rampa > 0 (+5 m int e -5 m ext), classes negativas rotuladas
+                # e uma borda dilatada de 4 px p/ ancorar o 0.0 externo.
+                pos_ramp = (dist_t > 0.0)
+                dil_zero_anchor = F.max_pool2d(
+                    pos_ramp.float().unsqueeze(1), kernel_size=9, stride=1, padding=4
+                ).squeeze(1) > 0.5
+                labeled_valid = (seg_target != self.ignore_index) & (seg_target != 0)
+                base_inside = pos_ramp | dil_zero_anchor | labeled_valid
+        elif src_mode == 'label':
             base_inside = (seg_target != self.ignore_index) & (seg_target != 0)
         else:
             base_inside = (dist_t > 0.0)
@@ -2428,35 +2470,46 @@ def generate_pseudo_targets(teacher, imgs, dists,
 
 def run_epoch(model, loader, criterion, optimizer, device,
               num_classes, ignore_index, is_train: bool,
-              task: str, scaler=None, teacher=None, report_class: int = 1):
+              task: str, scaler=None, teacher=None, report_class: int = 1,
+              grad_accum_steps: int = 1, grad_clip: float = 5.0,
+              clip_params=None, reg_mask_source: str = 'symmetric_band'):
     model.train() if is_train else model.eval()
 
     do_reg = task in ('multitask', 'regression')
     do_clf = task in ('multitask', 'classification')
+    accum_steps = max(1, int(grad_accum_steps)) if is_train else 1
+    params_to_clip = list(clip_params) if clip_params is not None else list(model.parameters())
 
     total_loss = 0.0
     n_ok = 0
+    accum_count = 0
     all_details: dict = {}
     all_rmse, all_mae, all_miou = [], [], []
-    # Contagens agregadas da classe de interesse (leucaena=1 por padrão)
     cls_tp = cls_fp = cls_fn = 0
 
-    # Collect a batch for visualisation
     vis_img = vis_reg_gt = vis_seg_gt = vis_reg_pred = vis_seg_pred = None
-    vis_aug_target = None        # alvo de distância aumentado (real + pseudo)
-    # guarda o aug_target do 1º batch quando a pseudo-rotulagem está ativa
+    vis_aug_target = None
     _first_aug = None
 
+    if is_train and optimizer is not None:
+        optimizer.zero_grad()
+
+    n_batches = len(loader)
     ctx = torch.enable_grad() if is_train else torch.no_grad()
     with ctx:
-        for batch_idx, (imgs, dists, labels) in enumerate(
+        for batch_idx, batch_items in enumerate(
                 tqdm(loader, leave=False, desc='train' if is_train else 'val')):
 
-            # imgs pode ser um tensor (single-source) ou uma lista [rgb, lidar]
-            # (LateFusion). Move tudo para o device de forma transparente.
+            if len(batch_items) == 4:
+                imgs, dists, labels, reg_masks = batch_items
+                reg_masks = reg_masks.to(device)
+            else:
+                imgs, dists, labels = batch_items
+                reg_masks = None
+
             if isinstance(imgs, (list, tuple)):
                 imgs = [t.to(device) for t in imgs]   # [rgb, lidar]
-                rgb_for_vis = imgs[0]                  # usado na visualização
+                rgb_for_vis = imgs[0]
             else:
                 imgs = imgs.to(device)                 # (B, C, H, W)
                 rgb_for_vis = imgs
@@ -2468,11 +2521,6 @@ def run_epoch(model, loader, criterion, optimizer, device,
             with torch.amp.autocast('cuda', enabled=(scaler is not None)):
                 if task == 'multitask':
                     reg_pred, seg_logits = model(imgs)
-                    # ── Pseudo-rotulagem online (só DISTÂNCIA) ───────
-                    # Em multitask, o professor (de regressão) injeta pseudo-copas
-                    # APENAS no alvo de distância. A classificação (espécie) usa só
-                    # rótulos REAIS — nunca inventamos espécie, evitando rótulo
-                    # de classe errado. seg_target (labels) segue intacto.
                     if is_train and teacher is not None:
                         aug_target, w_mask, n_ps = generate_pseudo_targets(
                             teacher, imgs, dists,
@@ -2490,11 +2538,13 @@ def run_epoch(model, loader, criterion, optimizer, device,
                             w_mask = w_mask + untouched_bg.float() * bg_w
                         loss, details = criterion(reg_pred, seg_logits,
                                                   aug_target, labels,
-                                                  reg_weight_mask=w_mask)
+                                                  reg_weight_mask=w_mask,
+                                                  reg_valid_mask=reg_masks)
                         if batch_idx == 0:
                             _first_aug = aug_target.detach()
                     else:
-                        loss, details = criterion(reg_pred, seg_logits, dists, labels)
+                        loss, details = criterion(reg_pred, seg_logits, dists, labels,
+                                                  reg_valid_mask=reg_masks)
                     for k, v in details.items():
                         all_details[k] = all_details.get(k, 0.0) + v
                 elif task == 'classification':
@@ -2507,21 +2557,13 @@ def run_epoch(model, loader, criterion, optimizer, device,
                     dist_hw = dists.squeeze(1)
                     bg_w = float(getattr(args, 'reg_bg_weight', 0.0))
 
-                    # ── Máscara base de validade da regressão ────────
-                    # 'dist'  → (dist > 0): inclui copas com espécie não anotada,
-                    #           mas pode incluir SOMBRA se o mapa de distância vazar.
-                    # 'label' → (label != ignore): só dentro do polígono de espécie
-                    #           anotado (estilo main_FINAL) — imune a sombra.
-                    _mask_src = getattr(args, 'reg_mask_source', 'dist')
-                    if _mask_src == 'label':
-                        # != 0 também exclui o fundo quando ele é classe treinada
+                    if reg_mask_source == 'symmetric_band' and reg_masks is not None:
+                        base_inside = reg_masks.bool()
+                    elif reg_mask_source == 'label':
                         base_inside = (labels != ignore_index) & (labels != 0)
                     else:
                         base_inside = (dist_hw > 0.0)
 
-                    # ── Pseudo-rotulagem online (self-training) ──────
-                    # Só no TREINO e se houver professor. Aumenta o alvo com
-                    # copas de alta confiança detectadas no fundo não anotado.
                     if is_train and teacher is not None:
                         aug_target, w_mask, n_ps = generate_pseudo_targets(
                             teacher, imgs, dists,
@@ -2533,8 +2575,6 @@ def run_epoch(model, loader, criterion, optimizer, device,
                             device        = device,
                         )
                         all_details['n_pseudo'] = all_details.get('n_pseudo', 0) + n_ps
-                        # combina com o soft-mask do fundo, se ativo: pixels de
-                        # fundo que NÃO viraram pseudo-copa recebem bg_w.
                         if bg_w > 0.0:
                             untouched_bg = (w_mask == 0.0)
                             w_mask = w_mask + untouched_bg.float() * bg_w
@@ -2550,9 +2590,6 @@ def run_epoch(model, loader, criterion, optimizer, device,
                     else:
                         loss = criterion(reg_pred, dists, mask=base_inside)
 
-            # ── Loss NaN/Inf: descarta o batch em vez de envenenar os pesos ──
-            # (um único backward com NaN deixa TODOS os pesos NaN e a rede passa
-            # a prever só a classe 0, já que argmax de NaN = 0)
             if not torch.isfinite(loss):
                 n_nonfinite = all_details.get('n_nonfinite_batches', 0) + 1
                 all_details['n_nonfinite_batches'] = n_nonfinite
@@ -2563,25 +2600,37 @@ def run_epoch(model, loader, criterion, optimizer, device,
                           f"(entrada finita={in_ok}) — batch descartado.")
                 continue
 
-            if is_train:
-                optimizer.zero_grad()
+            if is_train and optimizer is not None:
+                scaled_loss = loss / float(accum_steps)
                 if scaler:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-                    scaler.step(optimizer)
-                    scaler.update()
+                    scaler.scale(scaled_loss).backward()
                 else:
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-                    optimizer.step()
+                    scaled_loss.backward()
+                accum_count += 1
+                is_last_batch = (batch_idx == n_batches - 1)
+                if (accum_count >= accum_steps) or is_last_batch:
+                    if scaler:
+                        scaler.unscale_(optimizer)
+                        if grad_clip and grad_clip > 0:
+                            torch.nn.utils.clip_grad_norm_(params_to_clip, float(grad_clip))
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        if grad_clip and grad_clip > 0:
+                            torch.nn.utils.clip_grad_norm_(params_to_clip, float(grad_clip))
+                        optimizer.step()
+                    optimizer.zero_grad()
+                    accum_count = 0
 
             total_loss += loss.item()
             n_ok += 1
 
             # ── Metrics ───────────────────────────────────────
             if do_reg:
-                valid_mask = (dists.squeeze(1) > 0.0).cpu()   # dist>0 = dentro de copa
+                if reg_mask_source == 'symmetric_band' and reg_masks is not None:
+                    valid_mask = reg_masks.bool().cpu()
+                else:
+                    valid_mask = (dists.squeeze(1) > 0.0).cpu()
                 rmse, mae  = compute_regression_metrics(
                     reg_pred.detach().cpu(), dists.cpu(), valid_mask)
                 all_rmse.append(rmse); all_mae.append(mae)
@@ -2940,16 +2989,334 @@ def compute_class_weights(label_dir, num_classes, label_shift, ignore_index,
     return torch.tensor(w, dtype=torch.float32)
 
 
+class _TeeStream:
+    """Duplica stdout/stderr para arquivo de log persistente da execução."""
+    def __init__(self, primary, log_fh):
+        self.primary = primary
+        self.log_fh = log_fh
+
+    def write(self, data):
+        self.primary.write(data)
+        self.primary.flush()
+        if self.log_fh is not None and not self.log_fh.closed:
+            self.log_fh.write(data)
+            self.log_fh.flush()
+
+    def flush(self):
+        self.primary.flush()
+        if self.log_fh is not None and not self.log_fh.closed:
+            self.log_fh.flush()
+
+
+def describe_architecture_metadata(args, model) -> dict:
+    """Metadados explícitos e transparentes sobre backbone, inicialização e parâmetros."""
+    arch = str(getattr(args, "arch", "manet"))
+    pretrained_flag = bool(getattr(args, "pretrained", False))
+    latefusion = bool(getattr(args, "latefusion", False))
+
+    arch_specs = {
+        "manet": {
+            "family": "MA-Net (Multi-scale Attention Network)",
+            "implementation": "segmentation_models_pytorch.MAnet",
+            "encoder_backbone": "resnet50",
+            "encoder_depth": 4,
+            "initialization": "imagenet_pretrained" if pretrained_flag else "random_from_scratch",
+            "decoder_channels": [512, 256, 128, 64],
+            "decoder_attention": "position_attention_block(pab_channels=64) + multi_scale_fusion_attention",
+            "uses_imagenet_weights": pretrained_flag,
+        },
+        "unet": {
+            "family": "U-Net (with scSE decoder attention)",
+            "implementation": "segmentation_models_pytorch.Unet",
+            "encoder_backbone": "resnet50",
+            "encoder_depth": 4,
+            "initialization": "imagenet_pretrained" if pretrained_flag else "random_from_scratch",
+            "decoder_channels": [512, 256, 128, 64],
+            "decoder_attention": "scse",
+            "uses_imagenet_weights": pretrained_flag,
+        },
+        "unetplusplus": {
+            "family": "U-Net++ (Nested U-Net with scSE decoder attention)",
+            "implementation": "segmentation_models_pytorch.UnetPlusPlus",
+            "encoder_backbone": "resnet50",
+            "encoder_depth": 4,
+            "initialization": "imagenet_pretrained" if pretrained_flag else "random_from_scratch",
+            "decoder_channels": [512, 256, 128, 64],
+            "decoder_attention": "scse",
+            "uses_imagenet_weights": pretrained_flag,
+        },
+        "linknet": {
+            "family": "LinkNet",
+            "implementation": "segmentation_models_pytorch.Linknet",
+            "encoder_backbone": "resnet50",
+            "encoder_depth": 4,
+            "initialization": "imagenet_pretrained" if pretrained_flag else "random_from_scratch",
+            "decoder_channels": "smp_default_matching_resnet50_encoder",
+            "decoder_attention": "none",
+            "uses_imagenet_weights": pretrained_flag,
+        },
+        "BPATUNet": {
+            "family": "Custom Boundary-Preserving Channel-Attention U-Net (CNN-only, without transformer)",
+            "implementation": "custom_pytorch.BPATUNet",
+            "encoder_backbone": "custom_doubleconv_boundary_chatt_4stage(base_channels=64)",
+            "encoder_depth": 4,
+            "initialization": "random_from_scratch_kaiming",
+            "decoder_channels": [512, 256, 128, 64],
+            "decoder_attention": "boundary_enhancement_module + channel_attention",
+            "uses_imagenet_weights": False,
+            "note": "Treinada do zero (sem ResNet-50 / sem pesos ImageNet mesmo com --pretrained).",
+        },
+        "resunet": {
+            "family": "Custom Pre-Activation Residual U-Net (standard ResUNet, not ResUNet-a)",
+            "implementation": "custom_pytorch.ResUnetBackbone",
+            "encoder_backbone": "custom_preact_resblock_4stage(depths=[64,128,256,512])",
+            "encoder_depth": 3,
+            "initialization": "random_from_scratch_pytorch_default",
+            "decoder_channels": [256, 128, 64],
+            "decoder_attention": "none",
+            "uses_imagenet_weights": False,
+            "note": "Treinada do zero (sem ResNet-50 / sem pesos ImageNet mesmo com --pretrained).",
+        },
+    }
+    spec = dict(arch_specs.get(arch, {"family": arch, "encoder_backbone": "unknown"}))
+    total_params = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
+    spec["trainable_parameters_total"] = total_params
+    spec["late_fusion_enabled"] = latefusion
+    if latefusion and hasattr(model, "backbone_rgb") and hasattr(model, "backbone_lidar"):
+        p_opt = int(sum(p.numel() for p in model.backbone_rgb.parameters() if p.requires_grad))
+        p_lid = int(sum(p.numel() for p in model.backbone_lidar.parameters() if p.requires_grad))
+        spec["trainable_parameters_optical_branch"] = p_opt
+        spec["trainable_parameters_lidar_branch"] = p_lid
+        spec["trainable_parameters_fusion_and_heads"] = int(total_params - p_opt - p_lid)
+        spec["fusion_strategy"] = str(getattr(args, "fusion", "concat"))
+        spec["optical_in_channels"] = int(getattr(args, "channels", 4))
+        spec["lidar_in_channels"] = int(getattr(args, "lidar_channels", 2))
+        spec["branch_feature_channels"] = 64
+        spec["fused_feature_channels"] = 128
+        spec["segmentation_head_in_channels"] = 129 if getattr(args, "task", "multitask") == "multitask" else 128
+    return spec
+
+
+def _export_run_polygon_audit(args, train_set, run_root_dir: str):
+    """Mapeia explicitamente os IDs dos polígonos em treino, validação (blocos 1024px) e teste."""
+    import csv as _csv
+    import json as _json
+
+    masks_dir = os.path.dirname(str(getattr(args, "ref_path", "") or ""))
+    if not masks_dir or not os.path.isdir(masks_dir):
+        return None
+
+    base_json = os.path.join(masks_dir, "polygon_splits.json")
+    tr_gpkg = os.path.join(masks_dir, "ITCs_crowns_train.gpkg")
+    te_gpkg = os.path.join(masks_dir, "ITCs_crowns_test.gpkg")
+
+    records = []
+    train_ids, val_ids, train_val_shared_ids, test_ids = [], [], [], []
+    is_val = getattr(train_set, "is_val_blocks", None)
+    B = getattr(train_set, "val_block_size_used", None)
+    tf = getattr(train_set, "img_tf", None)
+    inv_tf = (~tf) if tf is not None else None
+
+    try:
+        import geopandas as gpd
+        if os.path.isfile(tr_gpkg):
+            gtr = gpd.read_file(tr_gpkg)
+            if train_set is not None and getattr(train_set, "img_crs", None) is not None and gtr.crs != train_set.img_crs:
+                gtr = gtr.to_crs(train_set.img_crs)
+            for idx, row in gtr.iterrows():
+                puid = str(row["poly_uid"]) if "poly_uid" in gtr.columns else f"TRAIN_POLY_{idx + 1:04d}"
+                dn_m = int(row["DN_mapped"]) if "DN_mapped" in gtr.columns else int(row.get("DN", -1))
+                sub_role = "train"
+                if is_val is not None and B and inv_tf is not None and row.geometry is not None:
+                    minx, miny, maxx, maxy = row.geometry.bounds
+                    corners = [inv_tf * (x, y) for x in (minx, maxx) for y in (miny, maxy)]
+                    cent_rc = inv_tf * (row.geometry.centroid.x, row.geometry.centroid.y)
+                    pts = corners + [cent_rc]
+                    in_v, in_t = False, False
+                    for col_f, row_f in pts:
+                        br = int(np.clip(int(row_f) // B, 0, is_val.shape[0] - 1))
+                        bc = int(np.clip(int(col_f) // B, 0, is_val.shape[1] - 1))
+                        if bool(is_val[br, bc]):
+                            in_v = True
+                        else:
+                            in_t = True
+                    if in_v and not in_t:
+                        sub_role = "val"
+                        val_ids.append(puid)
+                    elif in_v and in_t:
+                        sub_role = "train_and_val_blocks"
+                        train_val_shared_ids.append(puid)
+                        train_ids.append(puid)
+                        val_ids.append(puid)
+                    else:
+                        sub_role = "train"
+                        train_ids.append(puid)
+                else:
+                    train_ids.append(puid)
+                records.append({
+                    "poly_uid": puid,
+                    "dataset_split": "train",
+                    "effective_role": sub_role,
+                    "DN_mapped": dn_m,
+                    "spatial_block_id": str(row.get("spatial_block_id", "")),
+                    "spatial_group_id": str(row.get("spatial_group_id", "")),
+                    "area_m2": float(row["area_m2"]) if "area_m2" in gtr.columns else float(row.geometry.area),
+                })
+
+        if os.path.isfile(te_gpkg):
+            gte = gpd.read_file(te_gpkg)
+            for idx, row in gte.iterrows():
+                puid = str(row["poly_uid"]) if "poly_uid" in gte.columns else f"TEST_POLY_{idx + 1:04d}"
+                dn_m = int(row["DN_mapped"]) if "DN_mapped" in gte.columns else int(row.get("DN", -1))
+                test_ids.append(puid)
+                records.append({
+                    "poly_uid": puid,
+                    "dataset_split": "test_holdout",
+                    "effective_role": "test_holdout",
+                    "DN_mapped": dn_m,
+                    "spatial_block_id": str(row.get("spatial_block_id", "")),
+                    "spatial_group_id": str(row.get("spatial_group_id", "")),
+                    "area_m2": float(row["area_m2"]) if "area_m2" in gte.columns else float(row.geometry.area),
+                })
+    except Exception as exc:
+        print(f"  [audit][WARN] falha ao mapear GPKGs de polígonos ({exc}); usando fallback JSON.")
+        if os.path.isfile(base_json):
+            with open(base_json, "r", encoding="utf-8") as f:
+                jb = _json.load(f)
+            train_ids = list(jb.get("train_polygon_ids", []))
+            test_ids = list(jb.get("test_polygon_ids", []))
+
+    # Assert critico: intersecao ZERO entre treino/val e teste holdout
+    overlap_holdout = sorted((set(train_ids) | set(val_ids)) & set(test_ids))
+    assert len(overlap_holdout) == 0, f"Vazamento treino/teste nos IDs: {overlap_holdout}"
+
+    audit_payload = {
+        "masks_dir": masks_dir,
+        "val_block_size_px": B,
+        "val_fraction": float(getattr(args, "val_fraction", 0.0)),
+        "n_train_polygons": len(sorted(set(train_ids))),
+        "n_val_polygons": len(sorted(set(val_ids))),
+        "n_train_val_spanning_polygons": len(sorted(set(train_val_shared_ids))),
+        "n_test_holdout_polygons": len(sorted(set(test_ids))),
+        "train_test_id_overlap": 0,
+        "train_polygon_ids": sorted(set(train_ids)),
+        "val_polygon_ids": sorted(set(val_ids)),
+        "test_holdout_polygon_ids": sorted(set(test_ids)),
+        "polygons": records,
+    }
+    os.makedirs(run_root_dir, exist_ok=True)
+    out_j = os.path.join(run_root_dir, "polygon_splits_audit.json")
+    with open(out_j, "w", encoding="utf-8") as f:
+        _json.dump(audit_payload, f, indent=2, ensure_ascii=False)
+    if records:
+        out_c = os.path.join(run_root_dir, "polygon_splits_audit.csv")
+        with open(out_c, "w", newline="", encoding="utf-8") as f:
+            w = _csv.DictWriter(f, fieldnames=list(records[0].keys()))
+            w.writeheader()
+            w.writerows(records)
+    print(f"[audit] IDs de polígonos (treino={len(set(train_ids))}, val={len(set(val_ids))}, "
+          f"teste_holdout={len(set(test_ids))}) salvos em: {out_j}")
+    return audit_payload
+
+
+def _write_run_config_files(run_root_dir: str, model_dir: str, payload: dict):
+    """Grava config.json e config.yaml completos na raiz do run (e cópia em model_dir)."""
+    import json as _json
+
+    os.makedirs(run_root_dir, exist_ok=True)
+    for folder in {run_root_dir, model_dir}:
+        jpath = os.path.join(folder, "config.json")
+        with open(jpath, "w", encoding="utf-8") as f:
+            _json.dump(payload, f, indent=2, ensure_ascii=False)
+
+    ypath = os.path.join(run_root_dir, "config.yaml")
+    try:
+        import yaml as _pyyaml
+        with open(ypath, "w", encoding="utf-8") as f:
+            _pyyaml.safe_dump(payload, f, sort_keys=False, allow_unicode=True)
+    except Exception:
+        # Fallback YAML-compativel (JSON valido e subconjunto de YAML 1.2)
+        with open(ypath, "w", encoding="utf-8") as f:
+            _json.dump(payload, f, indent=2, ensure_ascii=False)
+
+
+def _write_training_history_logs(logs_dir: str, history: dict):
+    """Salva histórico época a época em CSV e JSON (incluindo evolução dos pesos de tarefa)."""
+    import csv as _csv
+    import json as _json
+
+    os.makedirs(logs_dir, exist_ok=True)
+    with open(os.path.join(logs_dir, "training_history.json"), "w", encoding="utf-8") as f:
+        _json.dump(history, f, indent=2, ensure_ascii=False)
+
+    n_ep = max(len(history.get("train", [])), len(history.get("val", [])))
+    rows = []
+    for idx in range(n_ep):
+        tr = history["train"][idx] if idx < len(history.get("train", [])) else {}
+        vl = history["val"][idx] if idx < len(history.get("val", [])) else {}
+        row = {"epoch": idx + 1}
+        for prefix, d in (("train", tr), ("val", vl)):
+            for k, v in d.items():
+                row[f"{prefix}_{k}"] = v
+        rows.append(row)
+    if rows:
+        fieldnames = []
+        for r in rows:
+            for k in r.keys():
+                if k not in fieldnames:
+                    fieldnames.append(k)
+        with open(os.path.join(logs_dir, "training_history.csv"), "w", newline="", encoding="utf-8") as f:
+            w = _csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerows(rows)
+
+
 def train(args):
     if not hasattr(args, 'task'):
         args = _resolve_task(args)
     args = _resolve_ignore(args)
+
+    # Normaliza batch efetivo (batch_size * grad_accum_steps)
+    eff_req = int(getattr(args, 'effective_batch_size', 0) or 0)
+    phys_bs = max(1, int(args.batch_size))
+    if eff_req > 0:
+        if eff_req % phys_bs != 0:
+            sys.exit(f"[ABORT] --effective_batch_size ({eff_req}) deve ser múltiplo de --batch_size ({phys_bs}).")
+        args.grad_accum_steps = eff_req // phys_bs
+    else:
+        args.grad_accum_steps = max(1, int(getattr(args, 'grad_accum_steps', 1) or 1))
+    args.effective_batch_size = phys_bs * args.grad_accum_steps
+
+    # Diretórios do modelo e do run pai (ex.: .../run-001/models -> run_root_dir = .../run-001)
+    os.makedirs(args.model_dir, exist_ok=True)
+    abs_model_dir = os.path.abspath(args.model_dir)
+    run_root_dir = (os.path.dirname(abs_model_dir)
+                    if os.path.basename(abs_model_dir).lower() == 'models'
+                    else abs_model_dir)
+    logs_dir = os.path.join(run_root_dir, 'logs')
+    os.makedirs(logs_dir, exist_ok=True)
+
+    log_file_path = os.path.join(logs_dir, 'train.log')
+    _log_fh = open(log_file_path, 'a', encoding='utf-8')
+    _orig_stdout, _orig_stderr = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(_orig_stdout, _log_fh)
+    sys.stderr = _TeeStream(_orig_stderr, _log_fh)
+    try:
+        return _train_inner(args, run_root_dir, logs_dir)
+    finally:
+        sys.stdout = _orig_stdout
+        sys.stderr = _orig_stderr
+        _log_fh.close()
+
+
+def _train_inner(args, run_root_dir: str, logs_dir: str):
     set_seed(args.seed, cudnn_benchmark=getattr(args, 'cudnn_benchmark', False))
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Device: {device}")
+    gpu_name = torch.cuda.get_device_name(0) if device.type == 'cuda' else 'cpu'
+    print(f"Device: {device} ({gpu_name})")
+    print(f"Batch: physical={args.batch_size} | grad_accum={args.grad_accum_steps} "
+          f"| effective={args.effective_batch_size}")
 
-    # ── Directories ───────────────────────────────────────────
-    os.makedirs(args.model_dir, exist_ok=True)
     fig_dir  = os.path.join(args.model_dir, 'figs')
     wgt_dir  = os.path.join(args.model_dir, 'weights')
     os.makedirs(fig_dir, exist_ok=True)
@@ -3023,6 +3390,10 @@ def train(args):
             val_fraction    = getattr(args, 'val_fraction', 0.2),
             val_block_size  = getattr(args, 'val_block_size', 1024),
             val_samples     = getattr(args, 'val_samples', 5000),
+            reg_mask_path   = getattr(args, 'reg_mask_path', None),
+            cluster_edge_m  = getattr(args, 'cluster_edge_m', 10.0),
+            reg_outer_anchor_m = getattr(args, 'reg_outer_anchor_m', 1.0),
+            focal_class     = int(getattr(args, 'report_class', 1)),
         )
         # validação = blocos espaciais reservados do mesmo raster (mesma
         # memória, sem recarregar). None se --val_fraction 0.
@@ -3187,7 +3558,8 @@ def train(args):
         )
 
     # ── Loss ──────────────────────────────────────────────────
-    optimizer_params = list(model.parameters())
+    all_trainable_params = list(model.parameters())
+    task_weight_params = []
     if args.task == 'multitask':
         criterion = MultitaskLoss(
             num_classes     = args.num_classes,
@@ -3200,11 +3572,11 @@ def train(args):
             reg_loss_type   = args.reg_loss,
             reg_include_bg  = getattr(args, 'reg_include_bg', False),
             reg_bg_weight   = getattr(args, 'reg_bg_weight', 0.0),
-            reg_mask_source = getattr(args, 'reg_mask_source', 'dist'),
+            reg_mask_source = getattr(args, 'reg_mask_source', 'symmetric_band'),
         ).to(device)
-        # Include loss task weights in optimiser if learnable
         if args.learn_task_weights:
-            optimizer_params += [criterion.log_var_reg, criterion.log_var_seg]
+            task_weight_params = [criterion.log_var_reg, criterion.log_var_seg]
+            all_trainable_params += task_weight_params
     elif args.task == 'classification':
         criterion = SegmentationLoss(
             num_classes     = args.num_classes,
@@ -3217,29 +3589,38 @@ def train(args):
                                   loss_type=args.reg_loss).to(device)
 
     # ── Optimiser & LR scheduler ──────────────────────────────
-    # SGD peak LR = base_lr (warmup → base_lr → cosine). experiment.yaml
-    # só costuma setar `lr`; phd-run agora passa --base_lr também. Se ainda
-    # vier só --lr (scripts antigos), não deixe o default base_lr=0.01
-    # explodir o finetune (era o bug do run-002: LR 2e-3…1e-2).
     if abs(float(args.base_lr) - 0.01) < 1e-15 and abs(float(args.lr) - 0.01) > 1e-15:
         print(f"[lr] --base_lr default 0.01 ignorado; usando --lr={args.lr} como peak")
         args.base_lr = float(args.lr)
+    momentum_val = float(getattr(args, 'momentum', 0.9))
+    grad_clip_val = float(getattr(args, 'grad_clip', 5.0))
     print(f"[lr] peak(base_lr)={args.base_lr:.2e} | warmup={args.warmup_epochs} ep "
-          f"| cosine até época {args.epochs}")
+          f"| cosine até época {args.epochs} | label_smoothing={args.label_smoothing}")
     print(f"[report] métricas de seg por época focadas na classe "
           f"{int(getattr(args, 'report_class', 1))} (treino ainda é multiclasse)")
 
-    # Very important! Only with SGD the regression model is capable of capturing multiple crowns
+    # CORREÇÃO CRÍTICA: inclui criterion.log_var_reg e criterion.log_var_seg no otimizador
+    # (sem weight_decay nos log-variâncias para não enviesar a incerteza homocedástica).
+    param_groups = [
+        {'params': list(model.parameters()), 'weight_decay': float(args.weight_decay)},
+    ]
+    if task_weight_params:
+        param_groups.append({
+            'params': task_weight_params,
+            'weight_decay': 0.0,
+        })
+        print("[multitask] Homoscedastic uncertainty weights (log_var_reg, log_var_seg) "
+              "ativos no otimizador SGD (weight_decay=0.0).")
+
     optimizer = torch.optim.SGD(
-        model.parameters(),
+        param_groups,
         lr=args.base_lr,
-        momentum=0.9,
-        weight_decay=args.weight_decay
+        momentum=momentum_val,
     )
 
     # Warm-up + cosine decay
     def lr_lambda(epoch):
-        if epoch < args.warmup_epochs:
+        if args.warmup_epochs > 0 and epoch < args.warmup_epochs:
             return (epoch + 1) / args.warmup_epochs
         progress = (epoch - args.warmup_epochs) / max(1, args.epochs - args.warmup_epochs)
         return 0.5 * (1 + np.cos(np.pi * progress))
@@ -3247,25 +3628,112 @@ def train(args):
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
     # Mixed precision scaler
-    use_amp = args.amp and device.type == 'cuda'
+    use_amp = bool(args.amp and device.type == 'cuda')
     scaler  = torch.amp.GradScaler('cuda') if use_amp else None
+
+    # ── Auditoria completa: arquitetura, polígonos e config imutável ──
+    arch_meta = describe_architecture_metadata(args, model)
+    poly_audit = _export_run_polygon_audit(args, train_set if on_the_fly else None, run_root_dir)
+    select_by_reg = (args.task == 'regression')
+    ckpt_criterion_name = 'min_val_mae_inside_mask' if select_by_reg else 'min_val_loss'
+
+    resolved_config = {
+        "architecture_metadata": arch_meta,
+        "hyperparameters": {
+            "task": args.task,
+            "patch_size_px": int(args.patch_size),
+            "epochs": int(args.epochs),
+            "batch_size_physical": int(args.batch_size),
+            "grad_accum_steps": int(args.grad_accum_steps),
+            "effective_batch_size": int(args.effective_batch_size),
+            "optimizer": {
+                "name": "SGD",
+                "peak_lr": float(args.base_lr),
+                "momentum": momentum_val,
+                "weight_decay_model": float(args.weight_decay),
+                "weight_decay_task_log_vars": 0.0 if task_weight_params else None,
+            },
+            "lr_scheduler": {
+                "name": "LinearWarmupCosineAnnealingLR",
+                "warmup_epochs": int(args.warmup_epochs),
+                "total_epochs": int(args.epochs),
+            },
+            "gradient_clipping": {
+                "enabled": grad_clip_val > 0,
+                "max_norm": grad_clip_val,
+            },
+            "loss": {
+                "segmentation": "MaskedCrossEntropyLoss + SoftDiceLoss",
+                "label_smoothing": float(args.label_smoothing),
+                "class_weights_scheme": str(getattr(args, "class_weights", "none")),
+                "class_weights_tensor": (class_weights.tolist() if class_weights is not None else None),
+                "ignore_index": int(args.effective_ignore_index),
+                "regression": str(args.reg_loss),
+                "reg_mask_source": str(getattr(args, "reg_mask_source", "symmetric_band")),
+                "cluster_edge_m": float(getattr(args, "cluster_edge_m", 10.0)),
+                "reg_outer_anchor_m": float(getattr(args, "reg_outer_anchor_m", 1.0)),
+                "homoscedastic_uncertainty_weighting": bool(args.task == "multitask" and args.learn_task_weights),
+                "task_weights_in_optimizer": bool(len(task_weight_params) == 2),
+                "fixed_w_reg": float(args.w_reg),
+                "fixed_w_seg": float(args.w_seg),
+            },
+            "normalization": {
+                "rgb_norm_method": getattr(args, "rgb_norm", None),
+                "rgb_min": getattr(args, "rgb_min", None),
+                "rgb_max": getattr(args, "rgb_max", None),
+                "lidar_norm_method": getattr(args, "lidar_norm", None),
+                "lidar_minmax_scope": getattr(args, "lidar_minmax_scope", "band") if latefusion else None,
+                "lidar_min": getattr(args, "lidar_min", None),
+                "lidar_max": getattr(args, "lidar_max", None),
+            },
+            "data_augmentation": {
+                "train_enabled": True,
+                "val_enabled": False,
+                "horizontal_flip_prob": 0.5,
+                "vertical_flip_prob": 0.5,
+                "random_rot90_multiples": [0, 90, 180, 270],
+            },
+            "sampling_and_validation": {
+                "on_the_fly": on_the_fly,
+                "train_samples_per_epoch": int(len(train_set)),
+                "val_samples_fixed": int(len(val_set)) if val_set is not None else 0,
+                "oversample_minority_classes_train": bool(getattr(args, "oversample", True)),
+                "val_fraction": float(getattr(args, "val_fraction", 0.2)),
+                "val_block_size_px": int(getattr(args, "val_block_size", 1024)),
+            },
+            "checkpoint_selection": {
+                "criterion": ckpt_criterion_name,
+            },
+            "reproducibility_and_hardware": {
+                "seed": int(args.seed),
+                "cudnn_benchmark": bool(getattr(args, "cudnn_benchmark", False)),
+                "cudnn_deterministic": not bool(getattr(args, "cudnn_benchmark", False)),
+                "amp_mixed_precision": use_amp,
+                "device": str(device),
+                "gpu_name": gpu_name,
+                "torch_version": torch.__version__,
+                "cuda_version": torch.version.cuda,
+                "num_workers": int(args.num_workers),
+                "prefetch_factor": int(getattr(args, "prefetch_factor", 4)),
+            },
+        },
+        "polygon_split_summary": {
+            "n_train_polygons": poly_audit.get("n_train_polygons") if poly_audit else None,
+            "n_val_polygons": poly_audit.get("n_val_polygons") if poly_audit else None,
+            "n_test_holdout_polygons": poly_audit.get("n_test_holdout_polygons") if poly_audit else None,
+            "audit_file": "polygon_splits_audit.json" if poly_audit else None,
+        },
+    }
+    _write_run_config_files(run_root_dir, args.model_dir, resolved_config)
+    print(f"[config] Configuração imutável e metadados da arquitetura salvos em: "
+          f"{os.path.join(run_root_dir, 'config.json')} e config.yaml")
 
     # ── Resume (se houver checkpoint em weights/) ─────────────
     start_epoch, best_val_loss, history = _maybe_resume(
         args, wgt_dir, model, optimizer, scheduler, scaler, criterion, device)
 
-    # ── Critério de "melhor modelo" ───────────────────────────
-    # Para REGRESSÃO pura, a 'loss' de validação é dominada pelo FUNDO
-    # (a maioria dos pixels é dist==0), então o "melhor por loss" tende a
-    # cair nas primeiras épocas, quando o modelo só prevê fundo — e as copas
-    # ficam fracas. Selecionamos pelo MAE calculado SÓ DENTRO das copas
-    # (dist>0), que mede o que realmente importa. Para classificação e
-    # multitask, mantemos a 'loss' como critério.
-    select_by_reg = (args.task == 'regression')
     best_reg_mae  = float('inf')
-    # Em resume de regressão, recupera o melhor MAE (dentro das copas) já
-    # observado, lendo do histórico salvo — assim o critério de "best" não
-    # reinicia e não sobrescreve um best melhor por um pior.
+    best_epoch_num = None
     if select_by_reg and isinstance(history.get('val'), list):
         maes = [m['mae'] for m in history['val']
                 if isinstance(m, dict) and m.get('mae') is not None]
@@ -3278,12 +3746,18 @@ def train(args):
         print(f"Epoch {epoch}/{args.epochs}  |  LR: {scheduler.get_last_lr()[0]:.2e}")
 
         # ── Train ─────────────────────────────────────────────
+        cur_lr = float(scheduler.get_last_lr()[0])
         report_cls = int(getattr(args, 'report_class', 1))
+        reg_msrc = str(getattr(args, 'reg_mask_source', 'symmetric_band'))
         train_metrics, train_vis = run_epoch(
             model, train_loader, criterion, optimizer, device,
             args.num_classes, args.effective_ignore_index, is_train=True,
             task=args.task, scaler=scaler, teacher=teacher,
             report_class=report_cls,
+            grad_accum_steps=args.grad_accum_steps,
+            grad_clip=grad_clip_val,
+            clip_params=all_trainable_params,
+            reg_mask_source=reg_msrc,
         )
         scheduler.step()
 
@@ -3294,15 +3768,31 @@ def train(args):
                 args.num_classes, args.effective_ignore_index, is_train=False,
                 task=args.task, scaler=None,
                 report_class=report_cls,
+                reg_mask_source=reg_msrc,
             )
         else:
-            # Sem validação (modo on-the-fly): usa as métricas de TREINO como
-            # referência para print e seleção de "best". A figura de validação
-            # também passa a usar a do treino.
             val_metrics, val_vis = train_metrics, train_vis
+
+        train_metrics['lr'] = cur_lr
+        val_metrics['lr'] = cur_lr
+        if args.task == 'multitask' and hasattr(criterion, 'log_var_reg'):
+            lvr = float(criterion.log_var_reg.item())
+            lvs = float(criterion.log_var_seg.item())
+            wr_now = float(np.exp(-lvr))
+            ws_now = float(np.exp(-lvs))
+            sr_now = float(np.exp(0.5 * lvr))
+            ss_now = float(np.exp(0.5 * lvs))
+            for md in (train_metrics, val_metrics):
+                md['log_var_reg'] = lvr
+                md['log_var_seg'] = lvs
+                md['sigma_reg'] = sr_now
+                md['sigma_seg'] = ss_now
+                md['learned_w_reg'] = wr_now
+                md['learned_w_seg'] = ws_now
 
         history['train'].append(train_metrics)
         history['val'].append(val_metrics)
+        _write_training_history_logs(logs_dir, history)
 
         # Explosão numérica: maioria dos batches descartados → pesos provavelmente NaN
         tr_frac = float(train_metrics.get('finite_frac', 1.0))
@@ -3332,10 +3822,13 @@ def train(args):
 
         print(f"  Train → {_fmt(train_metrics)}")
         print(f"  Val   → {_fmt(val_metrics)}")
-        if args.task == 'multitask' and args.learn_task_weights:
-            wr = float(np.exp(-criterion.log_var_reg.item()))
-            ws = float(np.exp(-criterion.log_var_seg.item()))
-            print(f"  Task weights → reg={wr:.3f}  seg={ws:.3f}")
+        if args.task == 'multitask' and hasattr(criterion, 'log_var_reg'):
+            lvr = float(criterion.log_var_reg.item())
+            lvs = float(criterion.log_var_seg.item())
+            wr = float(np.exp(-lvr))
+            ws = float(np.exp(-lvs))
+            print(f"  Task weights (homoscedastic) → w_reg={wr:.4f} (log_var={lvr:.4f})  "
+                  f"w_seg={ws:.4f} (log_var={lvs:.4f})")
 
         # ── Checkpoint: best weights ──────────────────────────
         # Regressão → seleciona pelo MAE dentro das copas (dist>0).
@@ -3358,6 +3851,7 @@ def train(args):
             is_best = cur_metric < best_val_loss
 
         if is_best:
+            best_epoch_num = epoch
             if select_by_reg and ('mae' in val_metrics):
                 best_reg_mae = cur_metric
             else:
@@ -3442,11 +3936,28 @@ def train(args):
         'args'         : vars(args),
     }, last_path)
 
-    # ── Loss curves (saved directly in model_dir) ─────────────
+    # ── Loss curves + atualização final do config.json/yaml ───
     _plot_loss_curves(history, args.model_dir, args.task)
+    _write_training_history_logs(logs_dir, history)
+
+    resolved_config["training_summary"] = {
+        "epochs_completed": int(last_epoch_done),
+        "best_epoch": int(best_epoch_num) if best_epoch_num is not None else None,
+        "best_val_loss": float(best_val_loss) if np.isfinite(best_val_loss) else None,
+        "final_learned_w_reg": (
+            float(np.exp(-criterion.log_var_reg.item()))
+            if (args.task == "multitask" and hasattr(criterion, "log_var_reg")) else None
+        ),
+        "final_learned_w_seg": (
+            float(np.exp(-criterion.log_var_seg.item()))
+            if (args.task == "multitask" and hasattr(criterion, "log_var_seg")) else None
+        ),
+    }
+    _write_run_config_files(run_root_dir, args.model_dir, resolved_config)
 
     print(f"\nTraining complete. Best val loss: {best_val_loss:.4f}")
     print(f"Model directory: {args.model_dir}")
+    print(f"Logs directory : {logs_dir}")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -3479,23 +3990,36 @@ def _save_vis(vis_data, fig_dir, epoch, split, args):
 
 
 def _plot_loss_curves(history, model_dir, task):
-    """Save training/validation loss curves (métricas conforme a task)."""
+    """Save training/validation loss curves (+ learned task weights evolution)."""
     epochs = range(1, len(history['train']) + 1)
     keys   = ['loss']
     if task in ('multitask', 'regression'):
         keys += ['rmse', 'mae']
     if task in ('multitask', 'classification'):
         keys.append('miou')
+    has_tw = any('learned_w_reg' in m for m in history.get('train', []))
+    n_panels = len(keys) + (1 if has_tw else 0)
 
-    fig, axes = plt.subplots(1, len(keys), figsize=(5 * len(keys), 4))
-    if len(keys) == 1: axes = [axes]
+    fig, axes = plt.subplots(1, n_panels, figsize=(5 * n_panels, 4))
+    if n_panels == 1:
+        axes = [axes]
 
-    for ax, key in zip(axes, keys):
+    for ax, key in zip(axes[:len(keys)], keys):
         tr = [m.get(key, np.nan) for m in history['train']]
         vl = [m.get(key, np.nan) for m in history['val']]
         ax.plot(epochs, tr, label='train')
         ax.plot(epochs, vl, label='val')
         ax.set_title(key); ax.legend(); ax.set_xlabel('Epoch')
+
+    if has_tw:
+        ax_tw = axes[-1]
+        wr = [m.get('learned_w_reg', np.nan) for m in history['train']]
+        ws = [m.get('learned_w_seg', np.nan) for m in history['train']]
+        ax_tw.plot(epochs, wr, label='w_reg = exp(-log_var_reg)')
+        ax_tw.plot(epochs, ws, label='w_seg = exp(-log_var_seg)')
+        ax_tw.set_title('learned_task_weights')
+        ax_tw.legend()
+        ax_tw.set_xlabel('Epoch')
 
     plt.tight_layout()
     path = os.path.join(model_dir, 'loss_curves.pdf')
@@ -3582,14 +4106,21 @@ def get_args():
                         'é descartado — a classe 0 não entra no treino nem é ignorada '
                         'via ignore_index; apenas patches TOTALMENTE rotulados são '
                         'usados. Útil quando você não quer treinar com a classe 0.')
-    p.add_argument('--reg_mask_source', type=str, default='label',
-                   choices=['dist', 'label'],
-                   help="Fonte da máscara de validade da REGRESSÃO. 'dist' (padrão): "
-                        "pixels com mapa de distância > 0 — captura copas com espécie "
-                        "não anotada, mas pode incluir SOMBRA se o mapa de distância "
-                        "vazar para áreas escuras. 'label' (estilo main_FINAL): só "
-                        "pixels dentro do polígono de ESPÉCIE anotado (label != fundo) "
-                        "— imune a sombra, pois sombra não está na anotação de espécie.")
+    p.add_argument('--reg_mask_source', type=str, default='symmetric_band',
+                   choices=['symmetric_band', 'dist', 'label'],
+                   help="Fonte da máscara de validade da REGRESSÃO L1. 'symmetric_band' "
+                        "(padrão): usa ITCs_reg_mask_train.tif (interior dos maciços + "
+                        "toda a rampa simétrica de 10 m [±5 m na borda] + polígonos "
+                        "explícitos de classes negativas). 'dist': apenas dist > 0. "
+                        "'label': apenas pixels dentro de polígonos rotulados (corta "
+                        "a metade externa de 5 m onde há classe 0).")
+    p.add_argument('--reg_mask_path', type=str, default='',
+                   help='[on-the-fly] Raster uint8 da máscara simétrica L1 '
+                        '(default: auto-detecta ITCs_reg_mask_train.tif ao lado de --depth_path).')
+    p.add_argument('--cluster_edge_m', type=float, default=10.0,
+                   help='Largura total (m) da faixa simétrica de transição (±cluster_edge_m/2).')
+    p.add_argument('--reg_outer_anchor_m', type=float, default=1.0,
+                   help='Faixa externa extra (m) além dos 5 m externos p/ ancorar alvo 0 na L1.')
 
     # Architecture
     p.add_argument('--arch', type=str, default='manet',
@@ -3759,8 +4290,8 @@ def get_args():
     
     p.add_argument('--learn_task_weights', type=_as_bool, default=True,
                    help='Use homoscedastic uncertainty to learn task weights automatically')
-    p.add_argument('--label_smoothing', type=float, default=0.01,
-                   help='Label smoothing for CE loss')
+    p.add_argument('--label_smoothing', type=float, default=0.1,
+                   help='Label smoothing for CE loss (padronizado em 0.1 conforme artigo)')
     p.add_argument('--class_weights', type=str, default='inverse',
                    choices=['none', 'inverse', 'median', 'effective', 'manual'],
                    help='Pondera a CrossEntropy para mitigar desbalanceamento de '
@@ -3773,11 +4304,18 @@ def get_args():
                         'Ex.: --class_weights_manual 1.0 2.5 3.0 1.2')
 
     # Training hyper-parameters
-    p.add_argument('--epochs',       type=int,   default=50)
-    p.add_argument('--batch_size',   type=int,   default=100)
+    p.add_argument('--epochs',       type=int,   default=30)
+    p.add_argument('--batch_size',   type=int,   default=4)
+    p.add_argument('--grad_accum_steps', type=int, default=1,
+                   help='Passos de acumulação de gradiente (effective_batch = batch_size * grad_accum_steps).')
+    p.add_argument('--effective_batch_size', type=int, default=0,
+                   help='Se > 0, ajusta grad_accum_steps automaticamente p/ manter batch efetivo fixo.')
     p.add_argument('--base_lr',      type=float, default=0.01)
     p.add_argument('--lr',           type=float, default=1e-4)
+    p.add_argument('--momentum',     type=float, default=0.9)
     p.add_argument('--weight_decay', type=float, default=1e-4)
+    p.add_argument('--grad_clip',    type=float, default=5.0,
+                   help='Norma máxima para gradient clipping (0 = desativado).')
     p.add_argument('--warmup_epochs',type=int,   default=5)
     p.add_argument('--num_workers',  type=int,   default=5)
     p.add_argument('--prefetch_factor', type=int, default=4,

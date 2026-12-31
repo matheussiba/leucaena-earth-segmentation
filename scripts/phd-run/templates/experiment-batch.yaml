@@ -1,12 +1,12 @@
-# Referencia do batch multi-rede (run_arch_batch).
+# Referencia padrao da suite controlada IGARSS (run_arch_batch).
 # No PHD_RUN_ROOT: experiments/experiment-batch.yaml
-# O batch deriva o nome da pasta de latefusion/task/patch_size, ex.:
-#   latefusion:true + multitask + 256 -> <rede>/latefusion-multitask-p256/
-#   latefusion:false + classification + 512 -> <rede>/single-classification-p512/
-# e so altera a linha network: no YAML copiado.
-# Cada run-00N ganha snapshot imutavel em .../run-00N/experiment.yaml.
 #
-# Edite AQUI epochs/lr/task/latefusion/patch/etc. — vale para todas as redes.
+# Padronizacao metodologica aplicada:
+#   - Divisao 80/20 espacialmente independente por blocos (labels.version=2, spatial_block)
+#   - Mascara simetrica L1 (+-5 m = 10 m totais + ancora externa + negativos explicitos)
+#   - Label smoothing = 0.1 (exposto como campo de 1a classe)
+#   - Homoscedastic uncertainty weighting ativo no otimizador SGD (log_var_reg, log_var_seg)
+#   - Batch size efetivo identico (effective_batch_size=4) e seed=42 deterministico
 
 network: PLACEHOLDER
 task: multitask
@@ -24,21 +24,38 @@ on_the_fly: true
 save_patches: false
 epochs: 30
 lr: 1.0e-4
+momentum: 0.9
+weight_decay: 1.0e-4
+warmup_epochs: 5
+grad_clip: 5.0
+label_smoothing: 0.1
 pretrained: true
+
+batch_size: 4
+grad_accum_steps: 1
+effective_batch_size: 4
+seed: 42
+cudnn_benchmark: false
 
 rgb_norm_method: minmax
 lidar_norm: minmax
 class_weights: inverse
 reg_loss: l1
+reg_mask_source: symmetric_band
 rgb_resolution: 0.25
 chm_resolution: 0.25
 output_crs: EPSG:31983
 
 labels:
-  version: 1
+  version: 2
+  split_mode: spatial_block
+  spatial_block_m: 512.0
+  merge_touching_m: 1.0
+  seed: 42
   classes_dist_map: [1]
   dist_map_as_cluster: true
   cluster_edge_m: 10.0
+  reg_outer_anchor_m: 1.0
   gaussian_sigma: 2
   chm_min_m: 4.0
   chm_filter_class: 1
@@ -46,7 +63,7 @@ labels:
 
 predict:
   overlaps: [0.3, 0.5, 0.7]
-  batch_size: 8
+  batch_size: 4
 
 post:
   sigma: 2
@@ -54,9 +71,11 @@ post:
   min_size: 500
   connectivity: 2
   save_filtered: true
+  vectorize: true
+  save_geojson: false
 
 profiles:
-  home: {batch: 2, workers: 2, prefetch: 2, shm: 8gb}
+  home: {batch: 4, workers: 2, prefetch: 2, shm: 8gb}
   lab:  {batch: 4, workers: 8, prefetch: 4, shm: 16gb}
 
 train_extra_args:
@@ -72,16 +91,12 @@ train_extra_args:
   - "True"
   - --save_every
   - 15
-  - --cudnn_benchmark
-  - "True"
   - --w_reg
   - 1.5
   - --w_seg
   - 1.0
   - --reg_include_bg
   - "False"
-  - --reg_mask_source
-  - label
   - --learn_task_weights
   - "True"
   - --ignore_index

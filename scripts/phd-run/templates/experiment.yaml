@@ -1,71 +1,78 @@
-# experiment.yaml - TODOS os botoes do modelo (iguais para QUALQUER rede).
+# experiment.yaml - Configuracao auditavel completa do modelo (qualquer rede).
 # Caminho (rascunho): experiments/<rede>/<nome>/experiment.yaml
-#   ref CLI: -experiment <rede>/<nome>
-# Snapshot imutavel por run (criado pelo runner na 1a fase com -run):
-#   experiments/<rede>/<nome>/run-00N/experiment.yaml
-# Editar este rascunho para o run-002 NAO altera o snapshot do run-001.
-# Trocar de rede = mudar `network:`. O que varia por PC fica no .env, nao aqui.
+# Snapshot imutavel por run:
+#   experiments/.../run-00N/experiment.yaml  +  config.json / config.yaml
 
-network: manet                 # -> --arch : unet|unetplusplus|manet|linknet|BPATUNet|resunet
+network: manet                 # unet | unetplusplus | manet | linknet | BPATUNet | resunet
 task: multitask                # multitask | classification | regression
 latefusion: true               # 2 bracos (RGBNIR + CHM/LiDAR)
-fusion: concat                 # concat | gated | xattn  (so com latefusion)
-channels: 4                    # bandas opticas (RGBNIR)
+fusion: concat                 # concat | gated | xattn
+channels: 4                    # bandas opticas (B, G, R, NIR)
 lidar_channels: 2              # CHM + INTENSITY
 num_classes: 6
-report_class: 1                # log por época: IoU/F1/P/R só desta classe (1=leucaena)
-bands_opt: [B, G, R, NIR]      # documental
-bands_lidar: [CHM, INTENSITY]  # documental
+report_class: 1                # 1 = Leucaena leucocephala
+bands_opt: [B, G, R, NIR]
+bands_lidar: [CHM, INTENSITY]
 
-patch_size: 512
-on_the_fly: true               # padrao; false => usa/gera patches salvos
-save_patches: false            # true => datasets/<id> ganha patches/ e id ganha __p<size>
-epochs: 60                     # default/max no template; override no experiment.yaml do PHD_RUN_ROOT
+patch_size: 256
+on_the_fly: true
+save_patches: false
+epochs: 30
 lr: 1.0e-4
+momentum: 0.9
+weight_decay: 1.0e-4
+warmup_epochs: 5
+grad_clip: 5.0
+label_smoothing: 0.1
 pretrained: true
 
-rgb_norm_method: minmax        # minmax | constant
-lidar_norm: minmax             # minmax | values
-class_weights: inverse         # none | inverse | median | effective | manual
-reg_loss: l1                   # l1 | mse | smooth_l1
+batch_size: 4
+grad_accum_steps: 1
+effective_batch_size: 4
+seed: 42
+cudnn_benchmark: false
+
+rgb_norm_method: minmax
+lidar_norm: minmax
+class_weights: inverse
+reg_loss: l1
+reg_mask_source: symmetric_band
 rgb_resolution: 0.25
 chm_resolution: 0.25
 output_crs: EPSG:31983
 
-# annotations: 261030-classes.gpkg   # opcional; default = unico .gpkg em annotations/
-# nomenc_field: NOMENC_10K            # opcional; default = auto-detecta
-# mask: use a flag -mask no run.cmd (aois/<aoi>-mask.gpkg); opcional -mask-gpkg PATH
-
-# proc 1 (rotulos)
 labels:
-  version: 1                   # dataset_id = <aoi>__lbl-v<version>
-  classes_dist_map: [1]        # classes que entram no mapa de distancia (1=leucaena)
+  version: 2
+  split_mode: spatial_block
+  spatial_block_m: 512.0
+  merge_touching_m: 1.0
+  seed: 42
+  classes_dist_map: [1]
   dist_map_as_cluster: true
   cluster_edge_m: 10.0
+  reg_outer_anchor_m: 1.0
   gaussian_sigma: 2
-  chm_min_m: 4.0               # leucaena so com CHM>4 (SO onde ha LiDAR: CHM<=4 -> classe 0)
+  chm_min_m: 4.0
   chm_filter_class: 1
   train_ratio: 0.8
 
-# proc 3 (predicao)
 predict:
   overlaps: [0.3, 0.5, 0.7]
-  batch_size: 8
+  batch_size: 4
 
-# proc 4 (pos-processo do pred_dist.tif)
 post:
   sigma: 2
   threshold: 0.5
   min_size: 500
   connectivity: 2
   save_filtered: true
+  vectorize: true
+  save_geojson: false
 
-# hardware por PC (TRAIN_PROFILE no .env escolhe)
 profiles:
-  home: {batch: 2, workers: 2, prefetch: 2, shm: 8gb}
+  home: {batch: 4, workers: 2, prefetch: 2, shm: 8gb}
   lab:  {batch: 4, workers: 8, prefetch: 4, shm: 16gb}
 
-# escotilha: flags extras repassadas verbatim ao 02_train.py
 train_extra_args:
   - --samples
   - 10000
@@ -79,16 +86,12 @@ train_extra_args:
   - "True"
   - --save_every
   - 15
-  - --cudnn_benchmark
-  - "True"
   - --w_reg
   - 1.5
   - --w_seg
   - 1.0
   - --reg_include_bg
   - "False"
-  - --reg_mask_source
-  - label
   - --learn_task_weights
   - "True"
   - --ignore_index

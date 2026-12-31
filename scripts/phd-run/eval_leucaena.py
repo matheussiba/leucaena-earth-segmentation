@@ -1,15 +1,35 @@
 """
-Avalia pred_class.tif vs labels (classe foco, default=1 leucaena) e devolve
-metricas para gravar no run.yaml / report.
+eval_leucaena.py
+================
+Avaliação rigorosa e livre de vazamento (HOLDOUT REAL = exclusivamente nos 20%
+de polígonos de teste `ITCs_labels_test.tif > 0`, excluindo explicitamente 100%
+dos pixels de treino `ITCs_labels_train.tif > 0`).
+
+Avalia SEPARADAMENTE e com nomes inequívocos as duas cabeças do modelo multitask:
+  1. Segmentation Head (`pred_class.tif`):
+       `seg_holdout_f1`, `seg_holdout_iou`, `seg_holdout_precision`,
+       `seg_holdout_recall`, `seg_scene_pct_class`
+  2. Regression Head pós-processada (`pred_reg_post_mask.tif` / `pred_dist_bin_*.tif`)
+     e vetorizada (`pred_reg_post_polygons.gpkg` / `.geojson`):
+       `reg_post_holdout_f1`, `reg_post_holdout_iou`, `reg_post_holdout_precision`,
+       `reg_post_holdout_recall`, `reg_post_scene_pct_class`,
+       `reg_vec_holdout_f1`, `reg_vec_holdout_iou`, `reg_vec_holdout_precision`,
+       `reg_vec_holdout_recall`, `reg_raw_holdout_mae`, `reg_raw_holdout_rmse`
+
+Salva em cada pasta de predição (`predictions/<aoi>/`):
+  - `evaluation_holdout.json` (métricas completas + lista auditável dos IDs dos
+    polígonos de teste avaliados e contagens de pixels)
+  - `evaluation_holdout.csv`  (tabela comparativa das saídas no holdout)
 
 Uso:
   python scripts/phd-run/eval_leucaena.py --root PHD_RUN_ROOT
-      # varre experiments/**/run-*/run.yaml e preenche predictions[].metrics
-  python scripts/phd-run/eval_leucaena.py --pred PATH --masks-dir PATH [--class 1]
+  python scripts/phd-run/eval_leucaena.py --pred-dir PATH --masks-dir PATH [--class 1]
 """
 from __future__ import annotations
 
 import argparse
+import csv
+import json
 import sys
 from pathlib import Path
 
@@ -18,19 +38,27 @@ sys.path.insert(0, str(HERE))
 import _miniyaml as yaml  # noqa: E402
 
 
-def _scores(pred, gt, c: int):
+def _binary_scores(pred_pos_1d, gt_pos_1d) -> dict:
     import numpy as np  # noqa: PLC0415
-    p = pred == c
-    g = gt == c
+
+    p = np.asarray(pred_pos_1d, dtype=bool)
+    g = np.asarray(gt_pos_1d, dtype=bool)
     tp = int((p & g).sum())
-    fp = int((p & ~g).sum())
-    fn = int((~p & g).sum())
-    iou = tp / (tp + fp + fn + 1e-9)
-    prec = tp / (tp + fp + 1e-9)
-    rec = tp / (tp + fn + 1e-9)
-    f1 = 2 * prec * rec / (prec + rec + 1e-9)
+    fp = int((p & (~g)).sum())
+    fn = int(((~p) & g).sum())
+    tn = int(((~p) & (~g)).sum())
+    denom_iou = tp + fp + fn
+    denom_p = tp + fp
+    denom_r = tp + fn
+    iou = (tp / denom_iou) if denom_iou > 0 else 0.0
+    prec = (tp / denom_p) if denom_p > 0 else 0.0
+    rec = (tp / denom_r) if denom_r > 0 else 0.0
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
     return {
-        "tp": tp, "fp": fp, "fn": fn,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
         "iou": round(float(iou), 6),
         "precision": round(float(prec), 6),
         "recall": round(float(rec), 6),
@@ -38,81 +66,327 @@ def _scores(pred, gt, c: int):
     }
 
 
+def _find_reg_post_raster(pred_dir: Path) -> Path | None:
+    canon = pred_dir / "pred_reg_post_mask.tif"
+    if canon.is_file():
+        return canon
+    bins = sorted(pred_dir.glob("pred_dist_bin_*.tif"))
+    return bins[-1] if bins else None
+
+
+def _find_reg_post_vector(pred_dir: Path) -> Path | None:
+    for name in ("pred_reg_post_polygons.gpkg", "pred_reg_post_polygons.geojson"):
+        cand = pred_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_split_polygon_ids(masks_dir: Path) -> dict:
+    """Recupera lista explícita de IDs dos polígonos de treino e teste p/ auditoria."""
+    split_json = masks_dir / "polygon_splits.json"
+    if split_json.is_file():
+        try:
+            d = json.loads(split_json.read_text(encoding="utf-8"))
+            return {
+                "split_mode": d.get("split_mode", "unknown"),
+                "min_train_test_polygon_distance_m": d.get("min_train_test_polygon_distance_m"),
+                "n_train_polygons": len(d.get("train_polygon_ids", [])),
+                "n_test_holdout_polygons": len(d.get("test_polygon_ids", [])),
+                "train_polygon_ids": d.get("train_polygon_ids", []),
+                "test_holdout_polygon_ids": d.get("test_polygon_ids", []),
+            }
+        except Exception:
+            pass
+
+    # Fallback para datasets antigos (lê ITCs_crowns_{train,test}.gpkg)
+    out = {
+        "split_mode": "legacy_unspecified",
+        "min_train_test_polygon_distance_m": None,
+        "n_train_polygons": None,
+        "n_test_holdout_polygons": None,
+        "train_polygon_ids": [],
+        "test_holdout_polygon_ids": [],
+    }
+    try:
+        import geopandas as gpd  # noqa: PLC0415
+        tr_g = masks_dir / "ITCs_crowns_train.gpkg"
+        te_g = masks_dir / "ITCs_crowns_test.gpkg"
+        if tr_g.is_file():
+            gtr = gpd.read_file(tr_g)
+            col = "poly_uid" if "poly_uid" in gtr.columns else ("instance_id" if "instance_id" in gtr.columns else None)
+            out["train_polygon_ids"] = (
+                [str(v) for v in gtr[col].tolist()]
+                if col else [f"LEGACY_TRAIN_{i+1:04d}" for i in range(len(gtr))]
+            )
+            out["n_train_polygons"] = len(gtr)
+        if te_g.is_file():
+            gte = gpd.read_file(te_g)
+            col = "poly_uid" if "poly_uid" in gte.columns else ("instance_id" if "instance_id" in gte.columns else None)
+            out["test_holdout_polygon_ids"] = (
+                [str(v) for v in gte[col].tolist()]
+                if col else [f"LEGACY_TEST_{i+1:04d}" for i in range(len(gte))]
+            )
+            out["n_test_holdout_polygons"] = len(gte)
+    except Exception:
+        pass
+    return out
+
+
 def eval_pred_vs_masks(
-    pred_tif: Path,
+    pred_tif_or_dir: Path,
     masks_dir: Path,
     report_class: int = 1,
+    write_artifacts: bool = True,
 ) -> dict | None:
-    """Compara pred_class com ITCs_labels_{train,test}.tif.
+    """
+    Avalia EXCLUSIVAMENTE no conjunto de teste holdout (`ITCs_labels_test.tif > 0`),
+    removendo 100% dos pixels pertencentes a polígonos de treino (`ITCs_labels_train.tif > 0`).
 
-    Metricas principais: labeled_* (so pixels com gt>0) — mesma tabela do batch.
+    Aceita tanto o diretório `predictions/<aoi>` quanto o caminho direto de `pred_class.tif`.
     """
     import numpy as np  # noqa: PLC0415
     import rasterio  # noqa: PLC0415
+    from rasterio.features import rasterize as rio_rasterize  # noqa: PLC0415
 
-    if not pred_tif.is_file():
-        return None
-    train_p = masks_dir / "ITCs_labels_train.tif"
+    p_in = Path(pred_tif_or_dir)
+    if p_in.is_dir():
+        pred_dir = p_in
+        seg_tif = pred_dir / "pred_class.tif"
+    else:
+        seg_tif = p_in
+        pred_dir = p_in.parent
+
     test_p = masks_dir / "ITCs_labels_test.tif"
-    if not train_p.is_file() and not test_p.is_file():
+    train_p = masks_dir / "ITCs_labels_train.tif"
+    if not test_p.is_file():
+        print(f"[eval][ABORT] ITCs_labels_test.tif ausente em {masks_dir} — impossível avaliar holdout.")
         return None
 
-    with rasterio.open(pred_tif) as src:
-        pred = src.read(1)
-    gt_tr = None
-    gt_te = None
-    if train_p.is_file():
-        with rasterio.open(train_p) as src:
-            gt_tr = src.read(1)
-    if test_p.is_file():
-        with rasterio.open(test_p) as src:
-            gt_te = src.read(1)
+    reg_post_tif = _find_reg_post_raster(pred_dir)
+    reg_vec_path = _find_reg_post_vector(pred_dir)
+    reg_raw_tif = pred_dir / "pred_dist.tif"
+    if not seg_tif.is_file() and reg_post_tif is None:
+        return None
 
-    h = pred.shape[0]
-    w = pred.shape[1]
-    if gt_tr is not None:
-        h = min(h, gt_tr.shape[0])
-        w = min(w, gt_tr.shape[1])
-    if gt_te is not None:
-        h = min(h, gt_te.shape[0])
-        w = min(w, gt_te.shape[1])
-    pred = pred[:h, :w]
+    with rasterio.open(test_p) as src_te:
+        gt_te = src_te.read(1)
+        ref_transform = src_te.transform
+        ref_crs = src_te.crs
+
+    gt_tr = None
+    if train_p.is_file():
+        with rasterio.open(train_p) as src_tr:
+            gt_tr = src_tr.read(1)
+
+    pred_seg = None
+    if seg_tif.is_file():
+        with rasterio.open(seg_tif) as src_seg:
+            pred_seg = src_seg.read(1)
+
+    pred_reg_post = None
+    if reg_post_tif is not None and reg_post_tif.is_file():
+        with rasterio.open(reg_post_tif) as src_rp:
+            pred_reg_post = src_rp.read(1)
+
+    # Alinha dimensões caso haja diferença de 1 px de borda
+    arrays_shapes = [gt_te.shape]
+    for arr in (gt_tr, pred_seg, pred_reg_post):
+        if arr is not None:
+            arrays_shapes.append(arr.shape)
+    h = min(s[0] for s in arrays_shapes)
+    w = min(s[1] for s in arrays_shapes)
+
+    gt_te = gt_te[:h, :w]
     if gt_tr is not None:
         gt_tr = gt_tr[:h, :w]
-    if gt_te is not None:
-        gt_te = gt_te[:h, :w]
+    if pred_seg is not None:
+        pred_seg = pred_seg[:h, :w]
+    if pred_reg_post is not None:
+        pred_reg_post = pred_reg_post[:h, :w]
 
-    if gt_tr is not None and gt_te is not None:
-        labeled = (gt_tr > 0) | (gt_te > 0)
-        gt_lab = np.where(gt_tr > 0, gt_tr, gt_te)
-    elif gt_tr is not None:
-        labeled = gt_tr > 0
-        gt_lab = gt_tr
-    else:
-        labeled = gt_te > 0
-        gt_lab = gt_te
+    # ── MÁSCARA ESTRITA DE HOLDOUT (0% de treino!) ───────────────
+    train_mask = (gt_tr > 0) if gt_tr is not None else np.zeros((h, w), dtype=bool)
+    raw_test_mask = (gt_te > 0)
+    overlap_train_test_px = int((raw_test_mask & train_mask).sum())
+    holdout_mask = raw_test_mask & (~train_mask)
 
-    lab = _scores(pred[labeled], gt_lab[labeled], report_class)
-    out = {
+    n_holdout_px = int(holdout_mask.sum())
+    if n_holdout_px == 0:
+        print(f"[eval][WARN] Nenhum pixel de teste holdout válido em {test_p}")
+        return None
+
+    gt_holdout_pos = (gt_te[holdout_mask] == int(report_class))
+    n_holdout_pos_px = int(gt_holdout_pos.sum())
+    n_holdout_neg_px = int((~gt_holdout_pos).sum())
+
+    split_audit = _load_split_polygon_ids(masks_dir)
+
+    out: dict = {
+        "eval_protocol": "strict_test_holdout_only",
+        "train_pixels_excluded": True,
         "report_class": int(report_class),
-        "labeled_f1": lab["f1"],
-        "labeled_iou": lab["iou"],
-        "labeled_precision": lab["precision"],
-        "labeled_recall": lab["recall"],
-        "leucaena_f1": lab["f1"],  # alias p/ report legado
-        "iou": lab["iou"],
-        "scene_pct_class": round(float(100.0 * (pred == report_class).mean()), 4),
+        "n_test_holdout_polygons": split_audit.get("n_test_holdout_polygons"),
+        "n_train_polygons": split_audit.get("n_train_polygons"),
+        "split_mode": split_audit.get("split_mode"),
+        "min_train_test_polygon_distance_m": split_audit.get("min_train_test_polygon_distance_m"),
+        "n_holdout_labeled_px": n_holdout_px,
+        "n_holdout_target_px": n_holdout_pos_px,
+        "n_holdout_negative_px": n_holdout_neg_px,
+        "n_overlap_train_excluded_px": overlap_train_test_px,
     }
-    if gt_tr is not None:
-        tr = _scores(pred, gt_tr, report_class)
-        out["train_recall"] = tr["recall"]
-        out["train_f1"] = tr["f1"]
-    if gt_te is not None:
-        te = _scores(pred, gt_te, report_class)
-        out["test_recall"] = te["recall"]
-        out["test_f1"] = te["f1"]
-        out["test_iou"] = te["iou"]
-        out["test_precision"] = te["precision"]
+
+    csv_rows = []
+
+    # ── 1) SEGMENTATION HEAD (`pred_class.tif`) NO HOLDOUT ───────
+    train_only_diag = {}
+    if pred_seg is not None:
+        seg_scores = _binary_scores(pred_seg[holdout_mask] == int(report_class), gt_holdout_pos)
+        seg_scene_pct = round(float(100.0 * (pred_seg == int(report_class)).mean()), 4)
+        out.update({
+            "seg_holdout_f1": seg_scores["f1"],
+            "seg_holdout_iou": seg_scores["iou"],
+            "seg_holdout_precision": seg_scores["precision"],
+            "seg_holdout_recall": seg_scores["recall"],
+            "seg_holdout_tp": seg_scores["tp"],
+            "seg_holdout_fp": seg_scores["fp"],
+            "seg_holdout_fn": seg_scores["fn"],
+            "seg_scene_pct_class": seg_scene_pct,
+        })
+        csv_rows.append({
+            "head": "segmentation_head",
+            "artifact": seg_tif.name,
+            "eval_split": "test_holdout_20pct_only",
+            "f1": seg_scores["f1"],
+            "iou": seg_scores["iou"],
+            "precision": seg_scores["precision"],
+            "recall": seg_scores["recall"],
+            "tp_px": seg_scores["tp"],
+            "fp_px": seg_scores["fp"],
+            "fn_px": seg_scores["fn"],
+            "scene_pct_positive": seg_scene_pct,
+        })
+        if gt_tr is not None and train_mask.any():
+            tr_sc = _binary_scores(
+                pred_seg[train_mask] == int(report_class),
+                gt_tr[train_mask] == int(report_class),
+            )
+            train_only_diag["segmentation_head_train_only"] = tr_sc
+
+    # ── 2) REGRESSION HEAD PÓS-PROCESSADA (RASTER BINÁRIO) ───────
+    if pred_reg_post is not None:
+        rp_scores = _binary_scores(pred_reg_post[holdout_mask] > 0, gt_holdout_pos)
+        rp_scene_pct = round(float(100.0 * (pred_reg_post > 0).mean()), 4)
+        out.update({
+            "reg_post_holdout_f1": rp_scores["f1"],
+            "reg_post_holdout_iou": rp_scores["iou"],
+            "reg_post_holdout_precision": rp_scores["precision"],
+            "reg_post_holdout_recall": rp_scores["recall"],
+            "reg_post_holdout_tp": rp_scores["tp"],
+            "reg_post_holdout_fp": rp_scores["fp"],
+            "reg_post_holdout_fn": rp_scores["fn"],
+            "reg_post_scene_pct_class": rp_scene_pct,
+            "reg_post_raster": reg_post_tif.name if reg_post_tif else None,
+        })
+        csv_rows.append({
+            "head": "regression_head_postprocessed_raster",
+            "artifact": reg_post_tif.name if reg_post_tif else "",
+            "eval_split": "test_holdout_20pct_only",
+            "f1": rp_scores["f1"],
+            "iou": rp_scores["iou"],
+            "precision": rp_scores["precision"],
+            "recall": rp_scores["recall"],
+            "tp_px": rp_scores["tp"],
+            "fp_px": rp_scores["fp"],
+            "fn_px": rp_scores["fn"],
+            "scene_pct_positive": rp_scene_pct,
+        })
+        if gt_tr is not None and train_mask.any():
+            train_only_diag["regression_head_post_train_only"] = _binary_scores(
+                pred_reg_post[train_mask] > 0,
+                gt_tr[train_mask] == int(report_class),
+            )
+
+    # ── 3) REGRESSION HEAD VETORIZADA (`.gpkg` / `.geojson`) ─────
+    if reg_vec_path is not None and reg_vec_path.is_file():
+        try:
+            import geopandas as gpd  # noqa: PLC0415
+            vgdf = gpd.read_file(reg_vec_path)
+            if len(vgdf) > 0:
+                if ref_crs is not None and vgdf.crs is not None and vgdf.crs != ref_crs:
+                    vgdf = vgdf.to_crs(ref_crs)
+                vec_burned = rio_rasterize(
+                    shapes=((geom, 1) for geom in vgdf.geometry if geom is not None and not geom.is_empty),
+                    out_shape=(h, w),
+                    transform=ref_transform,
+                    fill=0,
+                    dtype=np.uint8,
+                )
+            else:
+                vec_burned = np.zeros((h, w), dtype=np.uint8)
+            rv_scores = _binary_scores(vec_burned[holdout_mask] > 0, gt_holdout_pos)
+            rv_scene_pct = round(float(100.0 * (vec_burned > 0).mean()), 4)
+            out.update({
+                "reg_vec_holdout_f1": rv_scores["f1"],
+                "reg_vec_holdout_iou": rv_scores["iou"],
+                "reg_vec_holdout_precision": rv_scores["precision"],
+                "reg_vec_holdout_recall": rv_scores["recall"],
+                "reg_vec_n_polygons": int(len(vgdf)),
+                "reg_vec_file": reg_vec_path.name,
+            })
+            csv_rows.append({
+                "head": "regression_head_vectorized_polygons",
+                "artifact": reg_vec_path.name,
+                "eval_split": "test_holdout_20pct_only",
+                "f1": rv_scores["f1"],
+                "iou": rv_scores["iou"],
+                "precision": rv_scores["precision"],
+                "recall": rv_scores["recall"],
+                "tp_px": rv_scores["tp"],
+                "fp_px": rv_scores["fp"],
+                "fn_px": rv_scores["fn"],
+                "scene_pct_positive": rv_scene_pct,
+            })
+        except Exception as exc:  # noqa: BLE001
+            print(f"[eval][WARN] falha ao avaliar polígonos vetorizados ({reg_vec_path}): {exc}")
+
+    # ── 4) ERRO CONTÍNUO DA REGRESSION HEAD (`pred_dist.tif`) ────
+    dist_te_p = masks_dir / "ITCs_distance_test.tif"
+    rmask_te_p = masks_dir / "ITCs_reg_mask_test.tif"
+    if reg_raw_tif.is_file() and dist_te_p.is_file():
+        try:
+            with rasterio.open(reg_raw_tif) as sr, rasterio.open(dist_te_p) as sd:
+                p_dist = sr.read(1)[:h, :w].astype(np.float32)
+                g_dist = sd.read(1)[:h, :w].astype(np.float32)
+            if rmask_te_p.is_file():
+                with rasterio.open(rmask_te_p) as sm:
+                    rm_te = (sm.read(1)[:h, :w] > 0) & (~train_mask)
+            else:
+                rm_te = holdout_mask
+            valid_d = rm_te & np.isfinite(p_dist) & np.isfinite(g_dist)
+            if valid_d.any():
+                diff = p_dist[valid_d] - g_dist[valid_d]
+                out["reg_raw_holdout_mae"] = round(float(np.mean(np.abs(diff))), 6)
+                out["reg_raw_holdout_rmse"] = round(float(np.sqrt(np.mean(diff ** 2))), 6)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[eval][WARN] falha ao calcular MAE/RMSE holdout de pred_dist.tif: {exc}")
+
+    if write_artifacts:
+        pred_dir.mkdir(parents=True, exist_ok=True)
+        full_audit = {
+            "summary_metrics_holdout": out,
+            "holdout_polygon_audit": split_audit,
+            "diagnostics_train_only_not_for_reporting": train_only_diag,
+        }
+        (pred_dir / "evaluation_holdout.json").write_text(
+            json.dumps(full_audit, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        if csv_rows:
+            with (pred_dir / "evaluation_holdout.csv").open("w", newline="", encoding="utf-8") as f:
+                w_csv = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
+                w_csv.writeheader()
+                w_csv.writerows(csv_rows)
+
     return out
 
 
@@ -123,11 +397,30 @@ def masks_dir_for_dataset(root: Path, dataset_id: str) -> Path | None:
     return p if p.is_dir() else None
 
 
+def extract_holdout_summary(m: dict) -> dict:
+    """Extrai o resumo inequívoco das duas cabeças no holdout p/ gravar em run.yaml."""
+    keys = (
+        "eval_protocol", "report_class",
+        "n_test_holdout_polygons", "n_train_polygons", "split_mode",
+        "min_train_test_polygon_distance_m",
+        "seg_holdout_f1", "seg_holdout_iou", "seg_holdout_precision",
+        "seg_holdout_recall", "seg_scene_pct_class",
+        "reg_post_holdout_f1", "reg_post_holdout_iou", "reg_post_holdout_precision",
+        "reg_post_holdout_recall", "reg_post_scene_pct_class",
+        "reg_vec_holdout_f1", "reg_vec_holdout_iou", "reg_vec_holdout_precision",
+        "reg_vec_holdout_recall", "reg_vec_n_polygons",
+        "reg_raw_holdout_mae", "reg_raw_holdout_rmse",
+    )
+    return {k: m[k] for k in keys if k in m}
+
+
 def backfill_root(root: Path, report_class: int | None = None) -> int:
-    """Atualiza predictions[].metrics em todos os run.yaml sob experiments/."""
+    """Reavalia todas as predições sob experiments/**/run-*/run.yaml estritamente no holdout."""
     n = 0
     exp_root = root / "experiments"
     for run_yaml in sorted(exp_root.rglob("run.yaml")):
+        if "run-" not in run_yaml.parent.name:
+            continue
         try:
             data = yaml.load(run_yaml)
         except Exception as exc:  # noqa: BLE001
@@ -140,53 +433,56 @@ def backfill_root(root: Path, report_class: int | None = None) -> int:
             continue
         ds = data.get("dataset_id") or ""
         masks = masks_dir_for_dataset(root, ds)
+        if masks is None:
+            continue
         cfg_rc = report_class
         if cfg_rc is None:
             cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
             cfg_rc = int(cfg.get("report_class", 1) or 1)
+
         changed = False
         for p in preds:
             if not isinstance(p, dict):
                 continue
             aoi = p.get("aoi") or ""
-            out = p.get("out")
-            pred_tif = None
-            if out:
-                cand = Path(str(out).replace("/", "\\")) / "pred_class.tif"
-                if not cand.is_file():
-                    cand = Path(out) / "pred_class.tif"
-                if cand.is_file():
-                    pred_tif = cand
-            if pred_tif is None:
-                # fallback: sibling predictions/<aoi>/pred_class.tif
-                pred_tif = run_yaml.parent / "predictions" / aoi / "pred_class.tif"
-            if masks is None or not pred_tif.is_file():
+            out_raw = p.get("out")
+            pred_dir = None
+            if out_raw:
+                for cand in (Path(str(out_raw).replace("/", "\\")), Path(str(out_raw))):
+                    if cand.is_dir():
+                        pred_dir = cand
+                        break
+            if pred_dir is None:
+                cand_sib = run_yaml.parent / "predictions" / aoi
+                if cand_sib.is_dir():
+                    pred_dir = cand_sib
+            if pred_dir is None:
                 continue
-            m = eval_pred_vs_masks(pred_tif, masks, cfg_rc)
+
+            m = eval_pred_vs_masks(pred_dir, masks, cfg_rc, write_artifacts=True)
             if not m:
                 continue
             p["metrics"] = m
             changed = True
-            print(
-                f"[eval] {run_yaml.parent.relative_to(exp_root)} aoi={aoi} "
-                f"cls{cfg_rc} F1={m['labeled_f1']:.4f} IoU={m['labeled_iou']:.4f} "
-                f"P={m['labeled_precision']:.4f} R={m['labeled_recall']:.4f} "
-                f"cena={m['scene_pct_class']:.2f}%"
+            seg_s = (
+                f"SEG[F1={m['seg_holdout_f1']:.4f} IoU={m['seg_holdout_iou']:.4f} "
+                f"P={m['seg_holdout_precision']:.4f} R={m['seg_holdout_recall']:.4f}]"
+                if "seg_holdout_f1" in m else "SEG[n/a]"
             )
+            reg_s = (
+                f"REG_POST[F1={m['reg_post_holdout_f1']:.4f} IoU={m['reg_post_holdout_iou']:.4f} "
+                f"P={m['reg_post_holdout_precision']:.4f} R={m['reg_post_holdout_recall']:.4f}]"
+                if "reg_post_holdout_f1" in m else "REG_POST[pendente_post]"
+            )
+            print(f"[eval-holdout] {run_yaml.parent.relative_to(exp_root)} aoi={aoi} | {seg_s} | {reg_s}")
+
         if changed:
-            # espelha a 1a predicao da AOI de treino em metrics_train p/ o report
             aoi_train = data.get("aoi_train")
+            # Remove chave legada ambígua que misturava treino+teste
+            data.pop("metrics_train", None)
             for p in preds:
                 if p.get("aoi") == aoi_train and isinstance(p.get("metrics"), dict):
-                    mt = p["metrics"]
-                    data["metrics_train"] = {
-                        "leucaena_f1": mt.get("labeled_f1", mt.get("leucaena_f1")),
-                        "iou": mt.get("labeled_iou", mt.get("iou")),
-                        "precision": mt.get("labeled_precision"),
-                        "recall": mt.get("labeled_recall"),
-                        "scene_pct_class": mt.get("scene_pct_class"),
-                        "report_class": mt.get("report_class", cfg_rc),
-                    }
+                    data["metrics_holdout"] = extract_holdout_summary(p["metrics"])
                     break
             yaml.dump(data, run_yaml)
             n += 1
@@ -196,22 +492,24 @@ def backfill_root(root: Path, report_class: int | None = None) -> int:
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", help="PHD_RUN_ROOT — backfill todos os runs")
-    ap.add_argument("--pred", help="pred_class.tif (modo unitario)")
+    ap.add_argument("--root", help="PHD_RUN_ROOT — reavalia todos os runs no holdout")
+    ap.add_argument("--pred", help="pred_class.tif ou pasta predictions/<aoi>")
+    ap.add_argument("--pred-dir", help="Pasta predictions/<aoi> contendo pred_class.tif e pred_reg_post_mask.tif")
     ap.add_argument("--masks-dir", help="datasets/<id>/masks")
     ap.add_argument("--class", dest="report_class", type=int, default=1)
     a = ap.parse_args()
     if a.root:
         n = backfill_root(Path(a.root), a.report_class)
-        print(f"[OK] {n} run.yaml atualizado(s)")
+        print(f"[OK] {n} run.yaml atualizado(s) com métricas holdout das duas cabeças")
         return
-    if a.pred and a.masks_dir:
-        m = eval_pred_vs_masks(Path(a.pred), Path(a.masks_dir), a.report_class)
+    target = a.pred_dir or a.pred
+    if target and a.masks_dir:
+        m = eval_pred_vs_masks(Path(target), Path(a.masks_dir), a.report_class)
         if not m:
-            sys.exit("[ABORT] nao foi possivel avaliar (arquivos ausentes)")
-        print(m)
+            sys.exit("[ABORT] não foi possível avaliar (arquivos ausentes)")
+        print(json.dumps(m, indent=2, ensure_ascii=False))
         return
-    sys.exit("[ABORT] use --root PHD_RUN_ROOT  ou  --pred + --masks-dir")
+    sys.exit("[ABORT] use --root PHD_RUN_ROOT  ou  (--pred-dir | --pred) + --masks-dir")
 
 
 if __name__ == "__main__":

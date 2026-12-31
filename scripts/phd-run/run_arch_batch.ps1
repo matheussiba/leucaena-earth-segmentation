@@ -322,55 +322,18 @@ function Select-BestPatchFromStage1($stage1Jobs, [int]$fallbackPx) {
         Write-BatchLog "[patch-select][dry-run] Usando -RefPatchSize=$fallbackPx px como simulacao do vencedor do Estagio 1."
         return $fallbackPx
     }
-    $pyHelper = @'
-import json, sys
-from pathlib import Path
-
-exp_root = Path(sys.argv[1])
-aoi = sys.argv[2]
-run_name = sys.argv[3]
-fallback_px = int(sys.argv[4])
-out_json = Path(sys.argv[5])
-pairs = sys.argv[6:]  # "px=expRel"
-
-ranking = []
-for item in pairs:
-    px_s, exp_rel = item.split("=", 1)
-    px = int(px_s)
-    rd = exp_root / exp_rel / run_name
-    eval_j = rd / "predictions" / aoi / "evaluation_holdout.json"
-    score = None
-    metric_used = None
-    if eval_j.is_file():
-        data = json.loads(eval_j.read_text(encoding="utf-8"))
-        sm = data.get("summary_metrics_holdout") or {}
-        if sm.get("reg_post_holdout_f1") is not None:
-            score = float(sm["reg_post_holdout_f1"])
-            metric_used = "reg_post_holdout_f1"
-        elif sm.get("seg_holdout_f1") is not None:
-            score = float(sm["seg_holdout_f1"])
-            metric_used = "seg_holdout_f1"
-    ranking.append({"patch_size": px, "experiment": exp_rel, "score": score, "metric": metric_used})
-
-valid = [r for r in ranking if r["score"] is not None]
-if valid:
-    valid.sort(key=lambda r: (r["score"], -abs(r["patch_size"] - fallback_px)), reverse=True)
-    winner = valid[0]["patch_size"]
-    reason = f"best {valid[0]['metric']}={valid[0]['score']:.4f}"
-else:
-    winner = fallback_px
-    reason = "fallback (nenhuma metrica holdout disponivel)"
-
-payload = {"selected_patch_size": winner, "reason": reason, "ranking": ranking}
-out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-print(winner)
-'@
-    $argsList = @("-c", $pyHelper, $expRoot, $aoi, $run, "$fallbackPx", $selPath)
+    $selScript = Join-Path $PSScriptRoot "select_best_patch.py"
+    $argsList = @($selScript, $expRoot, $aoi, $run, "$fallbackPx", $selPath)
     foreach ($j in $stage1Jobs) {
         $argsList += "$($j.PatchSize)=$($j.ExpRel)"
     }
-    $winnerStr = (& python @argsList | Select-Object -Last 1).Trim()
-    $winnerPx = [int]$winnerStr
+    $rawOut = & python @argsList
+    if ($LASTEXITCODE -ne 0) {
+        Write-BatchLog "[patch-select][WARN] select_best_patch.py retornou exit $LASTEXITCODE; usando fallback=$fallbackPx px"
+        return $fallbackPx
+    }
+    $winnerStr = (($rawOut | Select-Object -Last 1) -as [string]).Trim()
+    $winnerPx = if ($winnerStr -match '^\d+$') { [int]$winnerStr } else { $fallbackPx }
     Write-BatchLog "[patch-select] Patch vencedor do Estagio 1: ${winnerPx} px (salvo em $selPath)"
     return $winnerPx
 }

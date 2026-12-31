@@ -49,6 +49,26 @@ def _tsum(r: dict) -> dict:
     return t if isinstance(t, dict) else {}
 
 
+def _phase_minutes(r: dict, phase: str) -> float | str:
+    from datetime import datetime  # noqa: PLC0415
+
+    ts = r.get("timestamps")
+    if not isinstance(ts, dict):
+        return ""
+    ph = ts.get(phase)
+    if not isinstance(ph, dict):
+        return ""
+    s, f = ph.get("started"), ph.get("finished")
+    if not s or not f:
+        return ""
+    try:
+        t0 = datetime.fromisoformat(str(s))
+        t1 = datetime.fromisoformat(str(f))
+        return round(max(0.0, (t1 - t0).total_seconds() / 60.0), 2)
+    except Exception:
+        return ""
+
+
 def collect(root: Path, exp_subdir: str | None = None) -> list[dict]:
     rows = []
     exp_root = root / "experiments"
@@ -58,6 +78,8 @@ def collect(root: Path, exp_subdir: str | None = None) -> list[dict]:
 
     for run_yaml in sorted(scan_root.rglob("run.yaml")):
         if "run-" not in run_yaml.parent.name:
+            continue
+        if "_prep" in run_yaml.parts:
             continue
         try:
             d = yaml.load(run_yaml)
@@ -127,16 +149,20 @@ def write_csv(rows: list[dict], out: Path):
         "status", "has_snapshot", "has_config_json",
         "encoder_backbone", "initialization", "uses_imagenet_weights", "trainable_params",
         "epochs", "lr", "effective_batch_size", "patch_size", "label_smoothing", "seed",
-        "task", "latefusion", "fusion", "reg_mask_source", "split_mode",
+        "task", "latefusion", "fusion", "concat_reg_to_seg", "rgb_bands", "lidar_bands",
+        "reg_mask_source", "split_mode",
         "n_train_polygons", "n_test_holdout_polygons",
+        "train_minutes", "predict_minutes",
         "best_epoch", "best_val_loss", "final_learned_w_reg", "final_learned_w_seg",
         "seg_holdout_f1", "seg_holdout_iou", "seg_holdout_precision", "seg_holdout_recall",
-        "seg_scene_pct_class",
+        "seg_holdout_bf1_1m", "seg_holdout_bf1_2m", "seg_scene_pct_class",
         "reg_post_holdout_f1", "reg_post_holdout_iou", "reg_post_holdout_precision",
-        "reg_post_holdout_recall", "reg_post_scene_pct_class",
+        "reg_post_holdout_recall", "reg_post_holdout_bf1_1m", "reg_post_holdout_bf1_2m",
+        "reg_post_scene_pct_class",
         "reg_vec_holdout_f1", "reg_vec_holdout_iou", "reg_vec_holdout_precision",
-        "reg_vec_holdout_recall", "reg_vec_n_polygons",
-        "reg_raw_holdout_mae", "reg_raw_holdout_rmse",
+        "reg_vec_holdout_recall", "reg_vec_holdout_bf1_1m", "reg_vec_holdout_bf1_2m",
+        "reg_vec_n_polygons",
+        "reg_raw_holdout_mae", "reg_raw_holdout_rmse", "reg_raw_holdout_pr_auc",
         "n_predictions", "predict_aois",
     ]
     with out.open("w", newline="", encoding="utf-8") as f:
@@ -172,10 +198,15 @@ def write_csv(rows: list[dict], out: Path):
                 "task": c.get("task", ""),
                 "latefusion": c.get("latefusion", ""),
                 "fusion": c.get("fusion", ""),
+                "concat_reg_to_seg": c.get("concat_reg_to_seg", ""),
+                "rgb_bands": c.get("rgb_bands", ""),
+                "lidar_bands": c.get("lidar_bands", ""),
                 "reg_mask_source": c.get("reg_mask_source", ""),
                 "split_mode": mh.get("split_mode", c.get("split_mode", "")),
                 "n_train_polygons": mh.get("n_train_polygons", ""),
                 "n_test_holdout_polygons": mh.get("n_test_holdout_polygons", ""),
+                "train_minutes": _phase_minutes(r, "train"),
+                "predict_minutes": _phase_minutes(r, "predict"),
                 "best_epoch": t.get("best_epoch", ""),
                 "best_val_loss": t.get("best_val_loss", ""),
                 "final_learned_w_reg": t.get("final_learned_w_reg", ""),
@@ -184,19 +215,26 @@ def write_csv(rows: list[dict], out: Path):
                 "seg_holdout_iou": mh.get("seg_holdout_iou", ""),
                 "seg_holdout_precision": mh.get("seg_holdout_precision", ""),
                 "seg_holdout_recall": mh.get("seg_holdout_recall", ""),
+                "seg_holdout_bf1_1m": mh.get("seg_holdout_bf1_1m", ""),
+                "seg_holdout_bf1_2m": mh.get("seg_holdout_bf1_2m", ""),
                 "seg_scene_pct_class": mh.get("seg_scene_pct_class", ""),
                 "reg_post_holdout_f1": mh.get("reg_post_holdout_f1", ""),
                 "reg_post_holdout_iou": mh.get("reg_post_holdout_iou", ""),
                 "reg_post_holdout_precision": mh.get("reg_post_holdout_precision", ""),
                 "reg_post_holdout_recall": mh.get("reg_post_holdout_recall", ""),
+                "reg_post_holdout_bf1_1m": mh.get("reg_post_holdout_bf1_1m", ""),
+                "reg_post_holdout_bf1_2m": mh.get("reg_post_holdout_bf1_2m", ""),
                 "reg_post_scene_pct_class": mh.get("reg_post_scene_pct_class", ""),
                 "reg_vec_holdout_f1": mh.get("reg_vec_holdout_f1", ""),
                 "reg_vec_holdout_iou": mh.get("reg_vec_holdout_iou", ""),
                 "reg_vec_holdout_precision": mh.get("reg_vec_holdout_precision", ""),
                 "reg_vec_holdout_recall": mh.get("reg_vec_holdout_recall", ""),
+                "reg_vec_holdout_bf1_1m": mh.get("reg_vec_holdout_bf1_1m", ""),
+                "reg_vec_holdout_bf1_2m": mh.get("reg_vec_holdout_bf1_2m", ""),
                 "reg_vec_n_polygons": mh.get("reg_vec_n_polygons", ""),
                 "reg_raw_holdout_mae": mh.get("reg_raw_holdout_mae", ""),
                 "reg_raw_holdout_rmse": mh.get("reg_raw_holdout_rmse", ""),
+                "reg_raw_holdout_pr_auc": mh.get("reg_raw_holdout_pr_auc", ""),
                 "n_predictions": len(preds),
                 "predict_aois": ";".join(sorted({p.get("aoi", "") for p in preds if p.get("aoi")})),
             })
@@ -225,8 +263,8 @@ def write_md(rows: list[dict], out: Path, title_suffix: str = ""):
     L += [
         "## 1. Segmentation Head (`pred_class.tif`) — Conjunto de Teste Holdout (20%)",
         "",
-        "| Rank | Rede | Patch | Batch Ef. | Encoder (Init) | Seg Holdout F1 | Seg Holdout IoU | Seg P | Seg R | % Cena | Path |",
-        "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---|",
+        "| Rank | Rede | Patch | Batch Ef. | Encoder (Init) | Seg Holdout F1 | Seg Holdout IoU | Seg P | Seg R | BF1@1m | % Cena | Path |",
+        "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     if ranked_seg:
         for i, (f1, r, mh) in enumerate(ranked_seg, 1):
@@ -241,7 +279,7 @@ def write_md(rows: list[dict], out: Path, title_suffix: str = ""):
                 f"{c.get('effective_batch_size', c.get('batch_size_physical','—'))} | "
                 f"`{enc}` ({init}) | **{_fmt4(f1)}** | {_fmt4(mh.get('seg_holdout_iou'))} | "
                 f"{_fmt4(mh.get('seg_holdout_precision'))} | {_fmt4(mh.get('seg_holdout_recall'))} | "
-                f"{cena_s} | `{r.get('_rel','')}` |"
+                f"{_fmt4(mh.get('seg_holdout_bf1_1m'))} | {cena_s} | `{r.get('_rel','')}` |"
             )
     else:
         L.append("| — | _(rode `python scripts/phd-run/run.py eval` p/ popular métricas holdout)_ | — | — | — | — | — | — | — | — | — |")
@@ -259,8 +297,8 @@ def write_md(rows: list[dict], out: Path, title_suffix: str = ""):
     L += [
         "## 2. Regression Head Pós-Processada & Vetorizada (`pred_reg_post_mask.tif` / `.gpkg`) — Conjunto de Teste Holdout (20%)",
         "",
-        "| Rank | Rede | Patch | RegPost Holdout F1 | RegPost Holdout IoU | RegPost P | RegPost R | Vec Holdout F1 | MAE Cont. | % Cena | Path |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| Rank | Rede | Patch | RegPost F1 | RegPost IoU | RegPost P | RegPost R | BF1@1m | Vec F1 | PR-AUC | MAE | % Cena | Path |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     if ranked_reg:
         for i, (f1, r, mh) in enumerate(ranked_reg, 1):
@@ -271,7 +309,8 @@ def write_md(rows: list[dict], out: Path, title_suffix: str = ""):
                 f"| {i} | {r.get('network','')} | {c.get('patch_size','—')} | "
                 f"**{_fmt4(f1)}** | {_fmt4(mh.get('reg_post_holdout_iou'))} | "
                 f"{_fmt4(mh.get('reg_post_holdout_precision'))} | {_fmt4(mh.get('reg_post_holdout_recall'))} | "
-                f"{_fmt4(mh.get('reg_vec_holdout_f1'))} | {_fmt4(mh.get('reg_raw_holdout_mae'))} | "
+                f"{_fmt4(mh.get('reg_post_holdout_bf1_1m'))} | {_fmt4(mh.get('reg_vec_holdout_f1'))} | "
+                f"{_fmt4(mh.get('reg_raw_holdout_pr_auc'))} | {_fmt4(mh.get('reg_raw_holdout_mae'))} | "
                 f"{cena_s} | `{r.get('_rel','')}` |"
             )
     else:

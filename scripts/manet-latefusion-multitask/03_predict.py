@@ -1311,11 +1311,15 @@ def save_raster(path: str, array: np.ndarray, meta: dict,
         rows, cols, n_bands = array.shape
 
     out_meta = meta.copy()
+    out_meta.pop('blockxsize', None)
+    out_meta.pop('blockysize', None)
     out_meta.update({
+        'driver'   : 'GTiff',     # garante GeoTIFF mesmo quando entrada e .vrt
         'count'    : n_bands,
         'dtype'    : dtype,
         'nodata'   : 0,
         'compress' : 'lzw',       # compressão sem perda
+        'tiled'    : True,
         'bigtiff'  : 'IF_SAFER',  # suporta arquivos > 4 GB
     })
 

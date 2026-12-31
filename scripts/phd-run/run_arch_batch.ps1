@@ -426,7 +426,8 @@ function Prepare-And-Run-Jobs($jobList) {
         $exp = $job.ExpRel
         $expDir = Join-Path $expRoot ($exp -replace '/', '\')
         $runTargetDir = Join-Path $expDir $run
-        if ((Test-Path (Join-Path $runTargetDir "run.yaml")) -and (-not $AllowResume) -and (-not $DryRun)) {
+        $runYamlFile = Join-Path $runTargetDir "run.yaml"
+        if ((Test-RunYamlPhaseFinished $runYamlFile "train") -and (-not $AllowResume) -and (-not $DryRun)) {
             throw "Execucao anterior detectada em $runTargetDir. Use novo -BatchId (padrao automatico) ou passe -Resume."
         }
         New-Item -ItemType Directory -Force -Path $expDir | Out-Null
@@ -508,7 +509,7 @@ Write-BatchLog "============================================================"
 $prepMarker = Join-Path $batchDir "prep_done.json"
 $needPrep = ($Stage -ne "eval_only") -and (-not ($AllowResume -and (Test-Path $prepMarker) -and (-not $ForceLidar) -and (-not $ForceResolve)))
 if ($needPrep) {
-    $prepExpRel = if ($stage1Jobs.Count -gt 0) { $stage1Jobs[0].ExpRel } else { "$BatchId/_prep" }
+    $prepExpRel = "$BatchId/_prep"
     $prepExpDir = Join-Path $expRoot ($prepExpRel -replace '/', '\')
     New-Item -ItemType Directory -Force -Path $prepExpDir | Out-Null
     $prepYamlPath = Join-Path $prepExpDir "experiment.yaml"

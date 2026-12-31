@@ -381,11 +381,18 @@ function Save-BatchManifest([int]$selectedPx) {
     ($manifestObj | ConvertTo-Json -Depth 6) | Set-Content -Path $manifestPath -Encoding UTF8
 }
 
+$batchT0 = Get-Date
+$script:TimedRunsCount = 0
+$script:TimedRunsTotalMin = 0.0
+
 function Prepare-And-Run-Jobs($jobList) {
     $okLocal = 0
     $failLocal = 0
     $skipLocal = 0
+    $idxJob = 0
+    $totalInList = @($jobList).Count
     foreach ($job in $jobList) {
+        $idxJob += 1
         $exp = $job.ExpRel
         $expDir = Join-Path $expRoot ($exp -replace '/', '\')
         $runTargetDir = Join-Path $expDir $run
@@ -413,25 +420,43 @@ function Prepare-And-Run-Jobs($jobList) {
         }
 
         $t0Job = Get-Date
-        Write-BatchLog "=== EXECUTANDO [$($job.StageGroup)] $exp (run=$run | train=$needTrain pred=$needPred post=$needPost) ==="
+        Write-BatchLog "=== EXECUTANDO ($idxJob/$totalInList) [$($job.StageGroup)] $exp (run=$run | train=$needTrain pred=$needPred post=$needPost) ==="
+        $tTrainMin = 0.0; $tPredMin = 0.0; $tPostMin = 0.0
         try {
             if ($needTrain) {
+                $tP0 = Get-Date
                 Invoke-Phd -ArgsList (@("train", "-experiment", $exp) + $common)
+                $tTrainMin = [math]::Round(((Get-Date) - $tP0).TotalMinutes, 2)
+                Write-BatchLog "  [TIME] train concluido em ${tTrainMin} min ($exp)"
             } else {
                 Write-BatchLog "  [SKIP] train ja concluido para $exp"
             }
             if ($needPred) {
+                $tP0 = Get-Date
                 Invoke-Phd -ArgsList (@("predict", "-experiment", $exp) + $common)
+                $tPredMin = [math]::Round(((Get-Date) - $tP0).TotalMinutes, 2)
+                Write-BatchLog "  [TIME] predict concluido em ${tPredMin} min ($exp)"
             } elseif (-not $SkipPredict) {
                 Write-BatchLog "  [SKIP] predict ja concluido para $exp"
             }
             if ($needPost) {
+                $tP0 = Get-Date
                 Invoke-Phd -ArgsList (@("post", "-experiment", $exp) + $common)
+                $tPostMin = [math]::Round(((Get-Date) - $tP0).TotalMinutes, 2)
+                Write-BatchLog "  [TIME] post concluido em ${tPostMin} min ($exp)"
             } elseif (-not $SkipPost -and -not $SkipPredict -and $taskKind -ne "classification") {
                 Write-BatchLog "  [SKIP] post ja concluido para $exp"
             }
             $dtMin = [math]::Round(((Get-Date) - $t0Job).TotalMinutes, 2)
-            Write-BatchLog "[OK] $exp concluido em ${dtMin} min"
+            $script:TimedRunsCount += 1
+            $script:TimedRunsTotalMin += $dtMin
+            $avgMin = [math]::Round($script:TimedRunsTotalMin / [math]::Max(1, $script:TimedRunsCount), 1)
+            $elapH = [math]::Round(((Get-Date) - $batchT0).TotalHours, 2)
+            $remInList = [math]::Max(0, $totalInList - $idxJob)
+            $etaStageH = [math]::Round(($remInList * $avgMin) / 60.0, 2)
+            $etaClock = (Get-Date).AddMinutes($remInList * $avgMin).ToString("dd/MM HH:mm")
+            Write-BatchLog "[OK] $exp | train=${tTrainMin}m pred=${tPredMin}m post=${tPostMin}m | total=${dtMin}m"
+            Write-BatchLog "[PROGRESS] bloco $idxJob/$totalInList | decorrido=${elapH}h | media/run=${avgMin}m | restante_bloco=~${etaStageH}h (prev. $etaClock)"
             $okLocal += 1
         } catch {
             $dtMin = [math]::Round(((Get-Date) - $t0Job).TotalMinutes, 2)

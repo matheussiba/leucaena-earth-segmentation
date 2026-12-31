@@ -3790,7 +3790,11 @@ def _train_inner(args, run_root_dir: str, logs_dir: str):
             best_reg_mae = float(min(maes))
 
     # ── Training loop ─────────────────────────────────────────
+    import time as _time
+    _t_loop0 = _time.time()
+    _ep_durations = []
     for epoch in range(start_epoch, args.epochs + 1):
+        _t_ep0 = _time.time()
         print(f"\n{'='*60}")
         print(f"Epoch {epoch}/{args.epochs}  |  LR: {scheduler.get_last_lr()[0]:.2e}")
 
@@ -3869,8 +3873,22 @@ def _train_inner(args, run_root_dir: str, logs_dir: str):
                 s += f"  mIoU={_f(m['miou'])}"
             return s
 
+        _ep_sec = _time.time() - _t_ep0
+        _ep_durations.append(_ep_sec)
+        _elap_sec = _time.time() - _t_loop0
+        _rem_ep = max(0, int(args.epochs) - int(epoch))
+        _eta_sec = (sum(_ep_durations) / len(_ep_durations)) * _rem_ep
+        def _fmt_dur(sec):
+            sec = int(round(max(0.0, sec)))
+            h, r = divmod(sec, 3600)
+            m, s = divmod(r, 60)
+            return f"{h}h{m:02d}m{s:02d}s" if h > 0 else f"{m}m{s:02d}s"
+        train_metrics['epoch_seconds'] = round(float(_ep_sec), 2)
+        val_metrics['epoch_seconds'] = round(float(_ep_sec), 2)
+
         print(f"  Train → {_fmt(train_metrics)}")
         print(f"  Val   → {_fmt(val_metrics)}")
+        print(f"  Time  → ep={_fmt_dur(_ep_sec)} | elapsed={_fmt_dur(_elap_sec)} | ETA={_fmt_dur(_eta_sec)}")
         if args.task == 'multitask' and hasattr(criterion, 'log_var_reg'):
             lvr = float(criterion.log_var_reg.item())
             lvs = float(criterion.log_var_seg.item())
